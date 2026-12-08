@@ -1,0 +1,33 @@
+name: Import verified Mint wingsuit GLB
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/import-mint-wingsuit.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and verify the exact user-approved asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          tmp="$(mktemp)"
+          trap 'rm -f "$tmp"' EXIT
+          curl --fail --location --retry 2 --max-time 90 --proto '=https' --proto-redir '=https' 'https://mint.gg/free-3d-models/download/wingsuit-flyer' --output "$tmp"
+          echo "9e05549b26024bac34508815212ad0103ab0d52fe77dac0cc987c50db69e3085  $tmp" | sha256sum --check --strict
+          test "$(git hash-object "$tmp")" = "e4e707669794b4663245e64d39c9e90b445c55a0"
+          if test -f assets/wingsuit-flyer.glb; then
+            cmp "$tmp" assets/wingsuit-flyer.glb
+            exit 0
+          fi
+          cp "$tmp" assets/wingsuit-flyer.glb
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- assets/wingsuit-flyer.glb
+          git commit -m 'Add exact verified Mint Wingsuit Flyer GLB (CC0)'
+          git push origin HEAD:main
