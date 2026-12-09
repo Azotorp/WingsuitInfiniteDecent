@@ -4593,13 +4593,8 @@ function syncLabelOwners(buffers = gridBuffers) {
 }
 
 function formatGroundLabel(surface) {
-  let metres = Math.max(0, Math.round(surface));
-  return metres < 1e3 ? metres + " m" : (metres / 1e3).toLocaleString("en-CA", {
-    minimumFractionDigits: 3,
-    maximumFractionDigits: 3
-  }) + " km";
+  return formatDistance(Math.max(0, Math.round(surface)));
 }
-
 function relativeGridText(delta) {
   let metres = Math.round(delta) || 0;
   return "(" + (metres > 0 ? "+" : "") + formatDistance(metres) + ")";
@@ -4636,7 +4631,7 @@ function gridArcLength(x,z,xx,zz,h,R){
 }
 function gridLengthText(length){
   const metres=Math.max(0,Math.round(length));
-  return metres<1000?metres+" m":(metres/1000).toFixed(3)+" km";
+  return metres<1000?metres+" m":(metres/1000).toLocaleString("en-CA",{minimumFractionDigits:0,maximumFractionDigits:3,useGrouping:false})+" km";
 }
 function buildGrid(i, p, g = gridBuffers[i], groundOnly = false, requested = gridRange(i, p.speed || 0), remote = false) {
   let step = gridSizes[i], range = gridGeometryRange(i, p.speed || 0, g, requested), R = radius(), angular = step / R, stride = gridStride(range), anchor = Math.max(range <= 4 ? 2 : 4, stride), ix = angular >= .1 ? 0 : Math.round(p.x / step / anchor) * anchor, iy = groundOnly ? 0 : Math.round(p.y / step / anchor) * anchor, iz = angular >= .1 ? 0 : Math.round(p.z / step / anchor) * anchor, key = [ R, ix, iy, iz, range, groundOnly, remote, gridLabelsVisible(i), cfg.gridRelativeLabels, cfg.gridGroundLabels, cfg.gridGroundLabelEnabled[i], cfg.gridSurfaceLines, spawnOrigin.y, updateWorldKey() ].join(",");
