@@ -171,9 +171,12 @@ function isSettingsObject(v) {
 }
 
 function validateGridSettings(c, i) {
-  c.gridTimeFullFast[i] = Math.max(c.gridTimeFast[i], c.gridTimeFullFast[i]);
-  c.gridTimeFullSlow[i] = Math.max(c.gridTimeFullFast[i], c.gridTimeFullSlow[i]);
-  c.gridTimeSlow[i] = Math.max(c.gridTimeFullSlow[i], c.gridTimeSlow[i]);
+  // Legacy cutoff fields remain compatible with existing exported settings.
+  // Derive soft shoulders from the two user-visible crossing-time endpoints.
+  c.gridTimeFullFast[i]=clamp(c.gridTimeFullFast[i],.001,1e5);
+  c.gridTimeFullSlow[i]=clamp(c.gridTimeFullSlow[i],c.gridTimeFullFast[i],1e5);
+  c.gridTimeFast[i]=c.gridTimeFullFast[i]*.5;
+  c.gridTimeSlow[i]=c.gridTimeFullSlow[i]*2;
   c.gridGroundFar[i] = Math.max(.1, c.gridGroundFar[i], c.gridGroundNear[i]);
   c.ranges[i] = Math.max(c.gridRangeMin[i], c.ranges[i]);
   c.gridOpticalFullPx[i] = Math.max(c.gridOpticalMinPx[i], c.gridOpticalFullPx[i]);
@@ -4200,15 +4203,13 @@ function gridSpeedFraction(i, speed) {
 }
 
 function gridSpeedOpacity(i, speed, mode = cfg.gridMode) {
-  const a = cfg.gridOpacityMin[i], b = cfg.gridOpacityMax[i], t = gridCrossingTime(i, speed), f = cfg.gridTimeFast[i], ff = cfg.gridTimeFullFast[i], ss = cfg.gridTimeFullSlow[i], sl = cfg.gridTimeSlow[i];
-  if (mode === "manual") return Math.max(a, b);
-  if (t < f) return cfg.gridOpacityAbove[i];
-  if (t < ff) return mix(cfg.gridOpacityAbove[i], b, smooth(gridLogFraction(t, f, ff)));
-  if (t <= ss) return mix(b, a, smooth(gridLogFraction(t, ff, ss)));
-  if (t < sl) return mix(a, cfg.gridOpacityBelow[i], smooth(gridLogFraction(t, ss, sl)));
-  return cfg.gridOpacityBelow[i];
+  const atMin=cfg.gridOpacityMax[i],atMax=cfg.gridOpacityMin[i],below=cfg.gridOpacityAbove[i],above=cfg.gridOpacityBelow[i],t=gridCrossingTime(i,speed);
+  const min=cfg.gridTimeFullFast[i],max=cfg.gridTimeFullSlow[i];
+  if(mode==="manual")return Math.max(atMin,atMax);
+  if(t<min)return mix(below,atMin,smooth(gridLogFraction(t,min*.5,min)));
+  if(t<=max)return mix(atMin,atMax,smooth(gridLogFraction(t,min,max)));
+  return mix(atMax,above,smooth(gridLogFraction(t,max,max*2)));
 }
-
 function gridRange(i, speed, mode = cfg.gridMode) {
   return mode === "manual" ? cfg.ranges[i] : mix(cfg.gridRangeMin[i], cfg.ranges[i], gridSpeedFraction(i, speed));
 }
@@ -6501,7 +6502,7 @@ function buildSettings() {
     let value = cfg[key][index];
     for (let i = 0; i < gridSizes.length; i++) {
       cfg[key][i] = value;
-      if (key === "gridRangeMin") cfg.ranges[i] = Math.max(cfg.ranges[i], value); else if (key === "ranges") cfg.gridRangeMin[i] = Math.min(cfg.gridRangeMin[i], value);
+      if (key === "gridRangeMin") cfg.ranges[i] = Math.max(cfg.ranges[i], value); else if (key === "ranges") cfg.gridRangeMin[i] = Math.min(cfg.gridRangeMin[i], value); else if(key==="gridTimeFullFast")cfg.gridTimeFullSlow[i]=Math.max(cfg.gridTimeFullSlow[i],value);else if(key==="gridTimeFullSlow")cfg.gridTimeFullFast[i]=Math.min(cfg.gridTimeFullFast[i],value);
     }
     for (let refresh of gridCardRefresh) refresh();
   }
@@ -6648,27 +6649,18 @@ function buildSettings() {
       controlsRefresh.push(c.refresh);
       return c;
     }
-    function exactTime(parent, key, title) {
-      const l = document.createElement("label"), n = document.createElement("input");
-      l.textContent = title;
-      n.type = "number";
-      n.min = .001;
-      n.max = 1e5;
-      n.step = "any";
-      n.setAttribute("aria-label", title);
-      parent.append(l, n);
-      n.onchange = () => {
-        const v = Number(n.value);
-        if (Number.isFinite(v) && v > 0) cfg[key][i] = clamp(v, .001, 1e5);
-        refreshGridCard();
-      };
-      const b = document.createElement("button");
-      b.type = "button";
-      b.textContent = "Copy to all";
-      b.className = "grid-copy-all";
-      b.onclick = () => copyGridSetting(key, i);
-      parent.appendChild(b);
-      controlsRefresh.push(() => n.value = cfg[key][i]);
+    function exactTime(parent,key,title){
+      const label=document.createElement("label"),n=document.createElement("input"),slider=document.createElement("input");
+      label.textContent=title;
+      n.type="number";n.min=.001;n.max=1e5;n.step="any";n.inputMode="decimal";n.setAttribute("aria-label",title+" exact number");
+      slider.type="range";slider.min=-3;slider.max=5;slider.step=.001;slider.setAttribute("aria-label",title+" slider");slider.title="Logarithmic crossing time, 0.001 to 100,000 seconds";
+      parent.append(label,n,slider);
+      function refresh(){const v=cfg[key][i];n.value=String(v);slider.value=Math.log10(v);}
+      function apply(v){if(Number.isFinite(v)&&v>0){v=clamp(v,.001,1e5);cfg[key][i]=v;if(key==="gridTimeFullFast")cfg.gridTimeFullSlow[i]=Math.max(cfg.gridTimeFullSlow[i],v);else cfg.gridTimeFullFast[i]=Math.min(cfg.gridTimeFullFast[i],v);}refreshGridCard();}
+      n.onchange=()=>apply(Number(n.value));
+      n.onkeydown=e=>{if(e.key==="Enter"){n.onchange();n.blur();}};
+      slider.oninput=()=>apply(Number(Math.pow(10,Number(slider.value)).toPrecision(3)));
+      copyControl(parent,{refresh},key,i);controlsRefresh.push(refresh);
     }
     function refreshGridCard() {
       validateGridSettings(cfg, i);
@@ -6677,18 +6669,16 @@ function buildSettings() {
     }
     const percent = v => Math.round(v * 100) + "%";
     const time = gridGroup("Crossing time · airborne", "grid-time");
-    small(time, "Faster = fewer seconds per cell; slower = more. Fade between four thresholds logarithmically.");
-    exactTime(time, "gridTimeFast", "Fast cutoff (s/cell)");
-    exactTime(time, "gridTimeFullFast", "Fast full-opacity time (s/cell)");
-    exactTime(time, "gridTimeFullSlow", "Slow full-opacity time (s/cell)");
-    exactTime(time, "gridTimeSlow", "Slow cutoff (s/cell)");
-    gridControl(time, "gridOpacityAbove", "Opacity faster than cutoff", 0, 1, .01, percent);
-    gridControl(time, "gridOpacityMax", "Fast endpoint opacity", 0, 1, .01, percent);
-    gridControl(time, "gridOpacityMin", "Slow endpoint opacity", 0, 1, .01, percent);
-    gridControl(time, "gridOpacityBelow", "Opacity slower than cutoff", 0, 1, .01, percent);
+    small(time,"Set the minimum and maximum crossing time in seconds. Shorter times mean faster travel. Opacity blends smoothly between the endpoints and into the outside values.");
+    exactTime(time,"gridTimeFullFast","Min crossing time (s)");
+    exactTime(time,"gridTimeFullSlow","Max crossing time (s)");
+    gridControl(time,"gridOpacityAbove","Opacity below min crossing time",0,1,.01,percent);
+    gridControl(time,"gridOpacityMax","Opacity at min crossing time",0,1,.01,percent);
+    gridControl(time,"gridOpacityMin","Opacity at max crossing time",0,1,.01,percent);
+    gridControl(time,"gridOpacityBelow","Opacity above max crossing time",0,1,.01,percent);
     const air = gridGroup("Airborne distance", "grid-air");
-    gridControl(air, "gridRangeMin", "Radius at slower endpoint", 1, 100, 1, rangeText);
-    gridControl(air, "ranges", "Radius at faster endpoint", 1, 100, 1, rangeText);
+    gridControl(air, "gridRangeMin", "Radius at max crossing time", 1, 100, 1, rangeText);
+    gridControl(air, "ranges", "Radius at min crossing time", 1, 100, 1, rangeText);
     const ground = gridGroup("Ground surface", "grid-ground");
     check(ground, "Enable ground lines and labels", () => cfg.gridGroundEnabled[i], v => cfg.gridGroundEnabled[i] = v);
     check(ground, "Show ground elevation labels", () => cfg.gridGroundLabelEnabled[i], v => {
@@ -6703,7 +6693,7 @@ function buildSettings() {
     const optical = gridGroup("Optical zoom detail", "grid-optical");
     check(optical, "Reveal distant airborne grid", () => cfg.gridOpticalAir[i], v => cfg.gridOpticalAir[i] = v);
     check(optical, "Reveal distant ground grid", () => cfg.gridOpticalGround[i], v => cfg.gridOpticalGround[i] = v);
-    check(optical, "Allow zoom to override crossing-time cutoff", () => cfg.gridOpticalOverride[i], v => cfg.gridOpticalOverride[i] = v);
+    check(optical, "Allow zoom to override crossing-time visibility", () => cfg.gridOpticalOverride[i], v => cfg.gridOpticalOverride[i] = v);
     gridControl(optical, "gridOpticalMinPx", "Minimum projected spacing", 1, 100, 1, v => v + " px");
     gridControl(optical, "gridOpticalFullPx", "Full visibility spacing", 1, 200, 1, v => v + " px");
     gridControl(optical, "gridOpticalMaxPx", "Coarse detail cutoff", 20, 1e3, 5, v => v + " px");
@@ -6711,7 +6701,7 @@ function buildSettings() {
     preview.className = "grid-preview";
     preview.appendChild(fill);
     f.appendChild(preview);
-    small(f, "Fast cutoff → full visibility → slow cutoff");
+    small(f, "Below min → min crossing time → max crossing time → above max");
     function refreshPreview() {
       const [ r, g, b ] = cfg.gridHex[i].slice(1).match(/../g).map(x => parseInt(x, 16)), color = v => "rgba(" + [ r, g, b, v ].join(",") + ")";
       fill.style.background = "linear-gradient(90deg," + color(cfg.gridOpacityAbove[i]) + " 0%," + color(cfg.gridOpacityMax[i]) + " 25%," + color(cfg.gridOpacityMin[i]) + " 75%," + color(cfg.gridOpacityBelow[i]) + " 100%)";
