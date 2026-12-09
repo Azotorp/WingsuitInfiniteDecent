@@ -3861,81 +3861,11 @@ function bufferPilotData(data) {
 
 const skyVS = `precision ${precision} float;attribute vec2 a;varying vec2 uv;void main(){uv=a;gl_Position=vec4(a,1.,1.);}`;
 
-const skyFS = `precision ${precision} float;varying vec2 uv;uniform vec3 fwd;uniform vec3 right;uniform vec3 up;uniform vec2 scale;uniform mat3 starWorld;uniform float starsOn;uniform sampler2D spacePhotoMap;
+const skyFS = `precision ${precision} float;varying vec2 uv;uniform vec3 fwd;uniform vec3 right;uniform vec3 up;uniform vec2 scale;uniform mat3 starWorld;uniform float starsOn;uniform float starPixel;
 ${atmosphereGLSL}
-// Real image sampled by world direction, not world position.
-vec3 spacePhoto(vec3 q){
-  float longitude=atan(q.z,q.x)/6.28318530718+.5;
-  float latitude=.5-asin(clamp(q.y,-1.,1.))/3.14159265359;
-  vec3 rgb=texture2D(spacePhotoMap,vec2(longitude,latitude)).rgb;
-  return min(vec3(1.),pow(max(rgb,vec3(0.)),vec3(.82))*1.45);
-}
-void main(){vec3 ray=normalize(fwd+right*uv.x*scale.x+up*uv.y*scale.y);vec3 sun=normalize(vec3(-.65,.78,-.4));float col=atmosphereColumn(ray,1.e12);vec3 c=scatterDepth(col,ray,sun);float brightness=max(max(c.r,c.g),c.b);float sunDot=dot(ray,sun);float visibility=starsOn*(1.-smoothstep(.008,.11,brightness))*(1.-smoothstep(.94,.997,sunDot));if(visibility>.001)c+=spacePhoto(normalize(starWorld*ray))*visibility;float disc=smoothstep(.999983,.999991,sunDot);c+=vec3(1.,.96,.86)*disc;gl_FragColor=vec4(clamp(c,0.,1.),1.);}`;
-
-
-/* Real photographic sky: ESO/S. Brunier, CC BY 4.0. NASA SVS catalog image fallback. */
-const spacePhotoTex=gl.createTexture();
-let spacePhotoState=0;
-function bindSpacePhoto(){
-  gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D,spacePhotoTex);
-}
-bindSpacePhoto();
-gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array([0,0,0,255]));
-gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
-gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
-gl.bindTexture(gl.TEXTURE_2D,null);
-function requestSpacePhoto(){
-  if(spacePhotoState!==0)return;
-  spacePhotoState=1;
-  const mobile=matchMedia("(pointer: coarse)").matches;
-  const limit=Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE),mobile?4096:8192);
-  const width=Math.pow(2,Math.floor(Math.log2(limit)));
-  const urls=[
-    "https://upload.wikimedia.org/wikipedia/commons/6/60/ESO_-_Milky_Way.jpg",
-    "https://cdn.eso.org/images/large/eso0932a.jpg",
-    "https://svs.gsfc.nasa.gov/vis/a000000/a003800/a003895/starmap_g"+(width>=8192?"8":"4")+"k.jpg",
-    "https://upload.wikimedia.org/wikipedia/commons/8/85/Solarsystemscope_texture_8k_stars_milky_way.jpg"
-  ];
-  function attempt(i){
-    if(i>=urls.length){spacePhotoState=-1;console.warn("Space photograph could not be loaded; procedural sky remains disabled.");return;}
-    const img=new Image();
-    img.crossOrigin="anonymous";
-    img.onerror=()=>attempt(i+1);
-    img.onload=()=>{
-      if(gl.isContextLost())return;
-      const old=gl.getParameter(gl.ACTIVE_TEXTURE);
-      gl.activeTexture(gl.TEXTURE0);
-      const prev=gl.getParameter(gl.TEXTURE_BINDING_2D),flip=gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL),premul=gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL);
-      let ok=false;
-      try{
-        if(Math.abs(img.width/img.height-2)>.03)throw Error("Expected 2:1 sky photograph");
-        const surface=document.createElement("canvas");
-        const w=Math.min(width,Math.pow(2,Math.ceil(Math.log2(img.width))));
-        surface.width=w;surface.height=w/2;
-        const ctx=surface.getContext("2d",{alpha:false});
-        if(!ctx)throw Error("Sky image canvas unavailable");
-        ctx.imageSmoothingQuality="high";ctx.drawImage(img,0,0,w,w/2);
-        bindSpacePhoto();
-        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
-        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,false);
-        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,surface);
-        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);
-        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
-        gl.generateMipmap(gl.TEXTURE_2D);
-        if(gl.getError()!==gl.NO_ERROR)throw Error("Sky texture upload failed");
-        surface.width=surface.height=1;
-        ok=true;spacePhotoState=2;console.info("Photographic sky:",img.width,img.height,"GPU:",w,w/2,urls[i]);
-      }catch(e){console.warn("Sky image attempt failed",e);}
-      finally{gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,flip);gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,premul);gl.bindTexture(gl.TEXTURE_2D,prev);gl.activeTexture(old);}
-      if(!ok)attempt(i+1);
-    };
-    img.src=urls[i];
-  }
-  attempt(0);
-}
+float starHash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+float stars(vec3 ray){vec3 q=normalize(starWorld*ray);vec2 uvS=vec2(atan(q.z,q.x)/6.2831853+.5,asin(clamp(q.y,-1.,1.))/3.14159265+.5)*vec2(720.,360.);vec2 id=floor(uvS),f=fract(uvS);float seed=starHash(id);vec2 point=.22+.56*vec2(starHash(id+17.),starHash(id+43.));vec2 delta=f-point;delta.x*=max(.12,sqrt(max(0.,1.-q.y*q.y)));float r=clamp(starPixel*114.6,.025,.16);float glow=1.-smoothstep(r*.35,r*1.2,length(delta));return step(.982,seed)*glow*(.28+.72*starHash(id+91.));}
+void main(){vec3 ray=normalize(fwd+right*uv.x*scale.x+up*uv.y*scale.y);vec3 sun=normalize(vec3(-.65,.78,-.4));float col=atmosphereColumn(ray,1.e12);vec3 c=scatterDepth(col,ray,sun);float brightness=max(max(c.r,c.g),c.b);float sunDot=dot(ray,sun);float starVisibility=(1.-smoothstep(.001,.035,brightness))*(1.-smoothstep(.94,.997,sunDot));c+=vec3(.85,.91,1.)*stars(ray)*starVisibility*starsOn;float disc=smoothstep(.999983,.999991,sunDot);c+=vec3(1.,.96,.86)*disc;gl_FragColor=vec4(clamp(c,0.,1.),1.);}`;
 
 const skyProg = gl.createProgram();
 
@@ -3955,7 +3885,7 @@ const skyLoc = {
   scale: gl.getUniformLocation(skyProg, "scale"),
   starWorld: gl.getUniformLocation(skyProg, "starWorld"),
   starsOn: gl.getUniformLocation(skyProg, "starsOn"),
-  spacePhotoMap: gl.getUniformLocation(skyProg, "spacePhotoMap")
+  starPixel: gl.getUniformLocation(skyProg, "starPixel")
 };
 
 const skyBuffer = gl.createBuffer();
@@ -4229,8 +4159,8 @@ function drawSky(eye, target, aspect, fov, up = [ 0, 1, 0 ], B, atmosphere) {
   gl.uniform2f(skyLoc.scale, t * aspect, t);
   bindAtmosphere(atmosphereSkyLoc, atmosphere);
   gl.uniformMatrix3fv(skyLoc.starWorld, false, [ ...B[0], ...B[1], ...B[2] ]);
-  gl.uniform1f(skyLoc.starsOn, cfg.spaceStars ? smooth((atmosphere.altitude * atmosphere.H - 25e3) / 55e3) : 0);
-  if(cfg.spaceStars && atmosphere.altitude * atmosphere.H >= 20e3) requestSpacePhoto(); bindSpacePhoto(); gl.uniform1i(skyLoc.spacePhotoMap,0);
+  gl.uniform1f(skyLoc.starsOn, cfg.spaceStars ? 1 : 0);
+  gl.uniform1f(skyLoc.starPixel, 2 * t / Math.max(1, canvas.height));
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   gl.disableVertexAttribArray(skyLoc.a);
   gl.depthMask(true);
@@ -6746,8 +6676,8 @@ function buildSettings() {
   range(phy, "Sea-level air density", 0, 5, .025, () => cfg.airDensity0, v => cfg.airDensity0 = v, v => v.toFixed(3) + " kg/m³");
   range(phy, "Atmosphere scale height", 1e3, 4e4, 100, () => cfg.airScaleHeight, v => cfg.airScaleHeight = v, v => formatDistance(v));
   range(phy, "Light scattering intensity", 0, 3, .05, () => cfg.atmosphereScattering, v => cfg.atmosphereScattering = v, v => v.toFixed(2) + "×");
-  check(phy, "Photographic space sky", () => cfg.spaceStars, v => cfg.spaceStars = v);
-  small(phy, "Spherical optical paths link sky and terrain haze to the configured density. Exponential air is rendered to 16 scale heights; the constant-density sandbox uses a finite visual shell. Space fades in from 25 to 80 km above sea level, including in vacuum. The sun is always enabled.");
+  check(phy, "Stars in dark sky", () => cfg.spaceStars, v => cfg.spaceStars = v);
+  small(phy, "Spherical optical paths link sky and terrain haze to the configured density. Exponential air is rendered to 16 scale heights; the constant-density sandbox uses a finite visual shell. The sun and starfield remain visible in vacuum.");
   small(phy, "Terminal speed is an outcome of forces, not a configured target. The exponential atmosphere is a game approximation.");
   let aero = field("Flight model · baseline");
   small(aero, "One aerodynamic force model. Experimental baseline; coefficients are locked for the first playtests.");
