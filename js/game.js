@@ -170,11 +170,30 @@ function isSettingsObject(v) {
   return !!v && typeof v === "object" && !Array.isArray(v);
 }
 
+// Shared crossing-time slider milestones, in seconds.
+const GRID_TIME_MAX=3600;
+const GRID_TIME_STOPS=(()=>{
+  const stops=[0,.001,.002,.005,.01,.02,.05,.1,.2,.5];
+  const append=(first,last,step)=>{for(let v=first;v<=last;v+=step)stops.push(v);};
+  append(1,25,1);append(30,60,5);append(70,120,10);
+  append(135,180,15);append(200,300,20);append(330,600,30);
+  append(660,1200,60);append(1320,1800,120);append(2100,3600,300);
+  return Object.freeze(stops);
+})();
+function normalizeGridTime(value){
+  const v=clamp(value,0,GRID_TIME_MAX);
+  return v>=1?Math.round(v):v||0;
+}
+function gridTimeStopIndex(v){
+  let lo=0,hi=GRID_TIME_STOPS.length-1;
+  while(lo<hi){const mid=(lo+hi)>>1;if(GRID_TIME_STOPS[mid]<v)lo=mid+1;else hi=mid;}
+  return lo>0 && v-GRID_TIME_STOPS[lo-1]<=GRID_TIME_STOPS[lo]-v?lo-1:lo;
+}
 function validateGridSettings(c, i) {
   // Legacy cutoff fields remain compatible with existing exported settings.
   // Derive soft shoulders from the two user-visible crossing-time endpoints.
-  c.gridTimeFullFast[i]=clamp(c.gridTimeFullFast[i],.001,1e5);
-  c.gridTimeFullSlow[i]=clamp(c.gridTimeFullSlow[i],c.gridTimeFullFast[i],1e5);
+  c.gridTimeFullFast[i]=normalizeGridTime(c.gridTimeFullFast[i]);
+  c.gridTimeFullSlow[i]=Math.max(c.gridTimeFullFast[i],normalizeGridTime(c.gridTimeFullSlow[i]));
   c.gridTimeFast[i]=c.gridTimeFullFast[i]*.5;
   c.gridTimeSlow[i]=c.gridTimeFullSlow[i]*2;
   c.gridGroundFar[i] = Math.max(.1, c.gridGroundFar[i], c.gridGroundNear[i]);
@@ -217,7 +236,7 @@ function normalizeSettings(saved, strict = false) {
           invalid(id);
           return x;
         }
-        let limits = k === "ranges" || k === "gridRangeMin" ? [ 1, 100 ] : k === "widths" ? [ 625e-6, 1 ] : k === "pixels" ? [ .5, 4 ] : k === "maxPixels" ? [ 0, 64 ] : k.startsWith("gridTime") ? [ .001, 1e5 ] : k === "gridGroundNear" ? [ 0, 100 ] : k === "gridGroundFar" ? [ .1, 100 ] : k.startsWith("gridOptical") ? [ 1, 2048 ] : [ 0, 1 ];
+        let limits = k === "ranges" || k === "gridRangeMin" ? [ 1, 100 ] : k === "widths" ? [ 625e-6, 1 ] : k === "pixels" ? [ .5, 4 ] : k === "maxPixels" ? [ 0, 64 ] : k.startsWith("gridTime") ? [ 0, GRID_TIME_MAX*2 ] : k === "gridGroundNear" ? [ 0, 100 ] : k === "gridGroundFar" ? [ .1, 100 ] : k.startsWith("gridOptical") ? [ 1, 2048 ] : [ 0, 1 ];
         return k === "ranges" || k === "gridRangeMin" ? Math.round(clamp(q, ...limits)) : clamp(q, ...limits);
       });
       continue;
@@ -4287,10 +4306,11 @@ function gridCrossingTime(i, speed) {
   return gridSizes[i] / Math.max(2, Number.isFinite(speed) ? speed : 2);
 }
 
-function gridLogFraction(t, a, b) {
-  return b > a ? clamp(Math.log(Math.max(t, a) / a) / Math.log(b / a), 0, 1) : t >= b ? 1 : 0;
+function gridLogFraction(t,a,b){
+  if(!(b>a))return t>=b?1:0;
+  if(a<=0)return clamp((t-a)/(b-a),0,1);
+  return clamp(Math.log(Math.max(t,a)/a)/Math.log(b/a),0,1);
 }
-
 function gridSpeedFraction(i, speed) {
   return 1 - gridLogFraction(gridCrossingTime(i, speed), cfg.gridTimeFullFast[i], cfg.gridTimeFullSlow[i]);
 }
@@ -6732,14 +6752,14 @@ function buildSettings() {
     function exactTime(parent,key,title){
       const label=document.createElement("label"),n=document.createElement("input"),slider=document.createElement("input");
       label.textContent=title;
-      n.type="number";n.min=.001;n.max=1e5;n.step="any";n.inputMode="decimal";n.setAttribute("aria-label",title+" exact number");
-      slider.type="range";slider.min=-3;slider.max=5;slider.step=.001;slider.setAttribute("aria-label",title+" slider");slider.title="Logarithmic crossing time, 0.001 to 100,000 seconds";
+      n.type="number";n.min=0;n.max=GRID_TIME_MAX;n.step="any";n.inputMode="decimal";n.setAttribute("aria-label",title+" exact number");
+      slider.type="range";slider.min=0;slider.max=GRID_TIME_STOPS.length-1;slider.step=1;slider.setAttribute("aria-label",title+" slider");slider.title="Smart time steps: 0 seconds to 1 hour";
       parent.append(label,n,slider);
-      function refresh(){const v=cfg[key][i];n.value=String(v);slider.value=Math.log10(v);}
-      function apply(v){if(Number.isFinite(v)&&v>0){v=clamp(v,.001,1e5);cfg[key][i]=v;if(key==="gridTimeFullFast")cfg.gridTimeFullSlow[i]=Math.max(cfg.gridTimeFullSlow[i],v);else cfg.gridTimeFullFast[i]=Math.min(cfg.gridTimeFullFast[i],v);}refreshGridCard();}
-      n.onchange=()=>apply(Number(n.value));
+      function refresh(){const v=cfg[key][i];n.value=String(v);slider.value=gridTimeStopIndex(v);slider.setAttribute("aria-valuetext",v+" seconds");}
+      function apply(v){if(Number.isFinite(v)&&v>=0){v=normalizeGridTime(v);cfg[key][i]=v;if(key==="gridTimeFullFast")cfg.gridTimeFullSlow[i]=Math.max(cfg.gridTimeFullSlow[i],v);else cfg.gridTimeFullFast[i]=Math.min(cfg.gridTimeFullFast[i],v);}refreshGridCard();}
+      n.onchange=()=>apply(n.value.trim()===""?NaN:Number(n.value));
       n.onkeydown=e=>{if(e.key==="Enter"){n.onchange();n.blur();}};
-      slider.oninput=()=>apply(Number(Math.pow(10,Number(slider.value)).toPrecision(3)));
+      slider.oninput=()=>apply(GRID_TIME_STOPS[Number(slider.value)]);
       copyControl(parent,{refresh},key,i);controlsRefresh.push(refresh);
     }
     function refreshGridCard() {
@@ -6749,7 +6769,7 @@ function buildSettings() {
     }
     const percent = v => Math.round(v * 100) + "%";
     const time = gridGroup("Crossing time · airborne", "grid-time");
-    small(time,"Set the minimum and maximum crossing time in seconds. Shorter times mean faster travel. Opacity blends smoothly between the endpoints and into the outside values.");
+    small(time,"Crossing time in seconds, from 0 to 3600 (1 hour). Smart slider steps become larger at longer times. Type an exact value if needed. Opacity blends smoothly between endpoints.");
     exactTime(time,"gridTimeFullFast","Min crossing time (s)");
     exactTime(time,"gridTimeFullSlow","Max crossing time (s)");
     gridControl(time,"gridOpacityAbove","Opacity below min crossing time",0,1,.01,percent);
