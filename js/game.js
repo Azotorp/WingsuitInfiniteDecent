@@ -42,7 +42,7 @@ const $ = id => document.getElementById(id);
 
 const copyDefaults = () => JSON.parse(JSON.stringify(defaults));
 
-const settingsSchema = 3, settingsFormat = "Infinite Descent settings", settingsVersion = "0.16.1";
+const settingsSchema = 3, settingsFormat = "Infinite Descent settings", settingsVersion = "0.16.2";
 
 const MAX_CONFIG_SPEED = 29979245800, MAX_CONFIG_KMH = MAX_CONFIG_SPEED * 3.6;
 
@@ -685,7 +685,7 @@ const precision = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT)
 
 const vs = `precision ${precision} float;attribute vec3 p;attribute vec3 n;attribute vec3 c;attribute float forestMask;varying float forestCoverage;uniform mat4 vp;uniform vec3 eye;uniform mat3 modelBasis;uniform vec3 modelOffset;uniform vec3 texturePhase;varying vec3 surfacePos;varying vec3 surfaceNormal;varying vec3 col;varying vec3 world;varying vec3 normal;varying float d;void main(){col=c;forestCoverage=forestMask;surfacePos=p+texturePhase;surfaceNormal=n;normal=modelBasis*n;world=modelBasis*p+modelOffset;d=length(world-eye);gl_Position=vp*vec4(world,1.);}`;
 
-const fs = `precision ${precision} float;varying vec3 col;varying vec3 world;varying vec3 normal;varying vec3 surfacePos;varying vec3 surfaceNormal;varying float d;varying float forestCoverage;uniform float fogOn;uniform float fogDistance;uniform float material;uniform float textureStrength;uniform sampler2D surfaceTex;
+const fs = `precision ${precision} float;varying vec3 col;varying vec3 world;varying vec3 normal;varying vec3 surfacePos;varying vec3 surfaceNormal;varying float d;varying float forestCoverage;uniform vec3 eye;uniform float fogOn;uniform float fogDistance;uniform float material;uniform float textureStrength;uniform sampler2D surfaceTex;
 ${atmosphereGLSL}
 vec4 terrainTex(vec3 q,vec3 w,float scale){q/=scale;return texture2D(surfaceTex,q.zy)*w.x+texture2D(surfaceTex,q.xz)*w.y+texture2D(surfaceTex,q.xy)*w.z;}
 void main(){vec3 N=normalize(normal),sun=normalize(vec3(-.65,.78,-.4));vec3 albedo=col;float detail=1.;
@@ -717,7 +717,11 @@ function shader(type, src) {
   let s = gl.createShader(type);
   gl.shaderSource(s, src);
   gl.compileShader(s);
-  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(s));
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    const message = gl.getShaderInfoLog(s);
+    gl.deleteShader(s);
+    throw Error((type === gl.VERTEX_SHADER ? "Vertex" : "Fragment") + " shader compilation failed: " + message);
+  }
   return s;
 }
 
