@@ -246,3 +246,17 @@ html.game-menu,body.game-menu{touch-action:pan-y}
  #touchActions #rudderLeft{left:calc(var(--left-safe) + (var(--stick-size) - var(--action-size))/2);bottom:calc(max(14px,env(safe-area-inset-bottom)) + var(--stick-size) + 8px)}
  #touchActions #rudderRight{right:calc(var(--right-safe) + (var(--stick-size) - var(--action-size))/2);bottom:calc(max(14px,env(safe-area-inset-bottom)) + var(--stick-size) + 8px)}
 }
+
+/* Unified orbit control. Scroll the multiplier list upward from its own anchor. */
+#orbitSelector[hidden],#orbitSpeedMenu[hidden]{display:none!important}
+#orbitSelector{position:absolute;right:20px;bottom:120px;display:flex;align-items:center;gap:5px;pointer-events:auto;z-index:8;--orbit-button:56px;--orbit-arrow:30px}
+#orbitSelector button{pointer-events:auto;margin:0;padding:3px;color:#f2f8ff;background:#142c3cbb;border:1px solid #d7f1ff99;font:750 11px system-ui;touch-action:manipulation}
+#orbitSelector #orbitCruiseToggle{width:var(--orbit-button);height:var(--orbit-button);border-radius:50%;white-space:normal;line-height:1.1}
+#orbitSelector #orbitSpeedExpand{width:var(--orbit-arrow);height:var(--orbit-arrow);border-radius:6px;font-size:18px}
+#orbitSelector #orbitSpeedMenu{position:absolute;right:0;bottom:calc(100% + 6px);width:72px;max-height:min(45dvh,300px);overflow-y:auto;overscroll-behavior:contain;touch-action:pan-y;background:#102330f2;border:1px solid #7695aa;border-radius:8px;padding:4px;display:flex;flex-direction:column;gap:3px;scrollbar-width:thin}
+#orbitSelector #orbitSpeedMenu button{flex:0 0 35px;width:100%;min-height:35px;border-radius:5px;touch-action:pan-y}
+#orbitSelector button[aria-pressed=true],#orbitSelector #orbitSpeedExpand[aria-expanded=true]{background:#216b62;border-color:#a3ffde}
+@media(pointer:coarse){
+ #orbitSelector{--orbit-button:var(--action-size);--orbit-arrow:clamp(28px,8dvh,40px);right:calc(var(--right-safe) + var(--stick-size) + 3px - var(--orbit-arrow));bottom:calc(var(--action-base) + 2 * (var(--action-size) + 8px))}
+ #orbitSelector #orbitSpeedMenu{max-height:max(45px,min(42dvh,calc(100dvh - var(--action-base) - 3 * var(--action-size) - 34px)));width:66px}
+}

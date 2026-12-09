@@ -2000,18 +2000,40 @@ function toggleOrbitAvoid(){
   orbitAvoid=!orbitAvoid;orbitAvoidScan=null;
   orbitNotice="AUTO TERRAIN AVOIDANCE "+(orbitAvoid?"ON":"OFF");orbitNoticeUntil=performance.now()+2500;
 }
-function toggleOrbitCruise(){
+const ORBIT_MULTIPLIERS=Object.freeze([1,2,3,4,5,6,8,10,15,20,25]);
+function cruiseSpeed(alt,multiplier=orbitCruise?.multiplier||1){return orbitSpeed(alt)*multiplier;}
+function setOrbitMenu(open){
+  const menu=$("orbitSpeedMenu"),allowed=!!(active&&launched&&!crashed&&player&&!player.grounded&&!settingsOpen);
+  open=!!open&&allowed;menu.hidden=!open;
+  $("orbitCruiseToggle").setAttribute("aria-expanded",String(open));
+  $("orbitSpeedExpand").setAttribute("aria-expanded",String(open));
+  if(open)for(const b of menu.querySelectorAll("[data-orbit-speed]")){
+    const selected=Number(b.dataset.orbitSpeed)===(orbitCruise?.multiplier||0);
+    b.setAttribute("aria-pressed",String(selected));
+  }
+}
+function toggleOrbitMenu(){setOrbitMenu($("orbitSpeedMenu").hidden);}
+function selectOrbitSpeed(multiplier){
   if(!active||!launched||crashed||!player||player.grounded||settingsOpen)return;
+  if(multiplier!==0&&!ORBIT_MULTIPLIERS.includes(multiplier))return;
+  setOrbitMenu(false);
   const p=player;
-  if(orbitCruise){
+  if(multiplier===0){
+    if(!orbitCruise)return;
     clearOrbitModes();p.flightControl=null;pathStamp=-Infinity;
-    orbitNotice="ORBIT CRUISE RELEASED · momentum retained";orbitNoticeUntil=performance.now()+3500;return;
+    orbitNotice="ORBIT RELEASED · momentum retained";orbitNoticeUntil=performance.now()+3500;return;
+  }
+  if(orbitCruise){
+    orbitCruise.multiplier=multiplier;orbitAvoidScan=null;
+    const old=Math.hypot(...p.vel),speed=cruiseSpeed(p.y,multiplier);
+    p.vel=old>1e-8?mul(p.vel,speed/old):mul(direction(p),speed);
+    p.speed=speed;pathStamp=-Infinity;updateTopSpeed(p);return;
   }
   if(orbitLock)releaseOrbit();
   clearTouch();boostLatched=false;spaceBoost=false;boostHeld=false;brakeHeld=false;
-  orbitCruise={pitch:0,bank:0};orbitAvoidScan=null;
+  orbitCruise={pitch:0,bank:0,multiplier};orbitAvoidScan=null;
   p.pitch=0;p.bank=0;p.attitude=levelFrame(p.yaw);p.flightControl=null;p.aero=null;p.takeoff=false;p.jumping=false;p.stalled=false;
-  p.speed=orbitSpeed(p.y);p.vel=[Math.sin(p.yaw)*p.speed,0,Math.cos(p.yaw)*p.speed];p.gLoad=0;
+  p.speed=cruiseSpeed(p.y,multiplier);p.vel=[Math.sin(p.yaw)*p.speed,0,Math.cos(p.yaw)*p.speed];p.gLoad=0;
   pathStamp=-Infinity;updateTopSpeed(p);
 }
 // Sample along the great-circle direction. The near sweep uses much finer
@@ -2049,7 +2071,7 @@ function orbitSweep(u,t,angle,startAlt,endAlt,avoid){
 }
 function orbitCruiseStep(p,dt){
   const o=orbitCruise,ctl=flightControls(),rudder=clamp((keys.e?1:0)-(keys.q?1:0)+rudderTouch,-1,1);
-  const speed=orbitSpeed(p.y),B=basis(p.x,p.z),u=B[1];
+  const speed=cruiseSpeed(p.y,o.multiplier),B=basis(p.x,p.z),u=B[1];
   const pitchTarget=ctl.dive*(35*Math.PI/180),response=1-Math.exp(-dt*4);
   o.pitch=mix(o.pitch,pitchTarget,response);o.bank=mix(o.bank,-ctl.turn*(35*Math.PI/180),response);
   // Q/E apply pure yaw. Normal bank steering remains available with A/D.
@@ -2070,7 +2092,7 @@ function orbitCruiseStep(p,dt){
   if(orbitAvoid)endAlt=Math.max(endAlt,sweep.floor);
   const oldAlt=p.y,dir=orbitPathPoint(u,t,angle),q=chart(mul(dir,radius())),tNext=orbitPathPoint(t,mul(u,-1),angle);
   p.x=q[0];p.z=q[2];p.y=Math.max(-radius()+1,endAlt);
-  const h=local(tNext,basis(p.x,p.z)),newSpeed=orbitSpeed(p.y);
+  const h=local(tNext,basis(p.x,p.z)),newSpeed=cruiseSpeed(p.y,o.multiplier);
   p.yaw=Math.atan2(h[0],h[2]);
   const vy=clamp((p.y-oldAlt)/Math.max(dt,1e-8),-newSpeed,newSpeed),hs=Math.sqrt(Math.max(0,newSpeed*newSpeed-vy*vy));
   p.vel=[Math.sin(p.yaw)*hs,vy,Math.cos(p.yaw)*hs];p.speed=newSpeed;
@@ -2827,7 +2849,7 @@ function step(dt) {
   cameraStep(dt);
   if(orbitCruise||orbitLock||player.grounded){
     airAccumulator = 0;
-    let n=orbitLock&&!orbitAvoid?1:Math.max(1,Math.ceil(dt/.025));
+    let n=orbitLock&&!orbitAvoid?1:Math.max(1,Math.ceil(dt/.025));if(orbitCruise)n=Math.min(256,Math.max(n,Math.ceil(cruiseSpeed(player.y)*dt/Math.max(.08,.08*(radius()+player.y)))));
     for (let i = 0; i < n && active; i++) physicsStep(dt / n);
   } else {
     airAccumulator = Math.min(.15, airAccumulator + dt);
@@ -5815,25 +5837,22 @@ function render(dt = 0) {
   $("pathToggle").textContent = "Path paused";
   $("boost").textContent = p.grounded ? "JUMP" : "BOOST";
   syncSprint(p);
-  $("orbitToggle").hidden = p.grounded;
+  $("orbitSelector").hidden=p.grounded||!active;if(p.grounded||!active)setOrbitMenu(false);
   $("mobileBrake").hidden = p.grounded;
   $("mobileBrake").setAttribute("aria-pressed", String(active && brakeOn()));
   hudStat("gload", p.gLoad.toFixed(1));
   let g = gravityAt(p.y);
   hudStat("localGravity", g >= 1e4 || g > 0 && g < .01 ? g.toExponential(2) : g.toFixed(2));
   hudStat("record", formatHudDistance(p.highest));
-  let status = $("orbitStatus"), button = $("orbitToggle");
+  let status=$("orbitStatus");
   status.hidden=!orbitCruise&&!orbitLock&&performance.now()>=orbitNoticeUntil;
-  $("orbitCruiseToggle").hidden=p.grounded;
+  const orbitButton=$("orbitCruiseToggle");orbitButton.textContent=orbitCruise?"ORBIT "+orbitCruise.multiplier+"×":"ORBIT";
   $("orbitCruiseToggle").setAttribute("aria-pressed",String(!!orbitCruise));
   $("orbitAvoidToggle").hidden=p.grounded;
   $("orbitAvoidToggle").setAttribute("aria-pressed",String(orbitAvoid));
   $("rudderLeft").hidden=$("rudderRight").hidden=!orbitCruise;
   $("boost").disabled=!!orbitCruise;$("mobileBrake").disabled=!!orbitCruise;
-  status.textContent=orbitCruise?"ORBIT CRUISE · "+fmt(p.speed*3.6)+" km/h · "+(orbitAvoid?"AUTO AVOID ON":"AUTO AVOID OFF"):orbitLock? "ORBIT LOCKED · " + formatDistance(orbitLock.alt) + " · " + fmt(p.speed * 3.6) + " km/h" + (orbitLock.alt <= cfg.maxHeight + 1.1 ? " · TERRAIN POSSIBLE" : "") : orbitNotice;
-  button.setAttribute("aria-pressed", String(!!orbitLock));
-  button.textContent=orbitLock?"RELEASE":"ORBIT";if(orbitLock&&orbitAvoid)status.textContent+=" · AUTO AVOID";
-  button.disabled = !orbitLock && (!active || !launched || crashed || p.grounded);
+  status.textContent=orbitCruise?"ORBIT "+orbitCruise.multiplier+"× · "+fmt(p.speed*3.6)+" km/h · "+(orbitAvoid?"AUTO AVOID ON":"AUTO AVOID OFF"):orbitLock? "ORBIT LOCKED · " + formatDistance(orbitLock.alt) + " · " + fmt(p.speed * 3.6) + " km/h" + (orbitLock.alt <= cfg.maxHeight + 1.1 ? " · TERRAIN POSSIBLE" : "") : orbitNotice;
   syncThrottle();
   syncBrake();
 }
@@ -5845,8 +5864,7 @@ function updateZoom(dt, held) {
   return Math.pow(10, smooth(zoomPhase));
 }
 
-function syncMenuUI() {
-  const open = !active || settingsOpen || loadingGame;
+function syncMenuUI(){const open=!active||settingsOpen||loadingGame;if(open&&!$("orbitSpeedMenu").hidden)setOrbitMenu(false);
   document.body.classList.toggle("game-menu", open);
   document.documentElement.classList.toggle("game-menu", open);
   $("pause").hidden=!launched;
@@ -6962,7 +6980,7 @@ function buildSettings() {
   range(controls, "Brake throttle", 0, 1, .01, () => cfg.brakeThrottle, v => setBrakeThrottle(v), v => Math.round(v * 100) + "%");
   range(cameraControls, "Switch speed tape to Mach at", .5, 1, .05, () => cfg.machSwitch, v => cfg.machSwitch = v, v => "M " + v.toFixed(2));
   range(cameraControls, "Mouse yoke full-deflection travel", 40, 300, 5, () => cfg.yokeRange, v => cfg.yokeRange = v, v => v + " px");
-  small(controls, "Left drag or left stick adjusts the camera offset in yaw and pitch without moving the character. The velocity-following chase camera recenters after look input ends in flight. Right drag acts like an analog WASD controller: up/down walks forward/back on the ground or dives/pulls up in flight; left/right turns on the ground or banks in flight; Alt / Hold brake slows actual velocity. Adjust live throttle with Q/E or the HUD; hold Space/BOOST, or toggle continuous boost with B. O / ORBIT holds altitude; I toggles Orbit Cruise; Q/E steer yaw without banking in Cruise; U toggles automatic orbit terrain avoidance. Terrain impacts remain enabled.");
+  small(controls, "Left drag or left stick adjusts the camera offset in yaw and pitch without moving the character. The velocity-following chase camera recenters after look input ends in flight. Right drag acts like an analog WASD controller: up/down walks forward/back on the ground or dives/pulls up in flight; left/right turns on the ground or banks in flight; Alt / Hold brake slows actual velocity. Adjust live throttle with Q/E or the HUD; hold Space/BOOST, or toggle continuous boost with B. O / ORBIT opens the orbital speed selector (1×–25× or Off). Q/E steer yaw without banking in Orbit; U toggles automatic orbit terrain avoidance. Terrain impacts remain enabled.");
   let touch = field("Mobile touch controls");
   range(touch, "Radial dead zone", .05, .35, .01, () => cfg.touchDeadzone, v => cfg.touchDeadzone = v, v => Math.round(v * 100) + "%");
   range(touch, "Directional (cross-axis) dead zone", 0, .3, .01, () => cfg.touchAxisDeadzone, v => cfg.touchAxisDeadzone = v, v => Math.round(v * 100) + "%");
@@ -7006,7 +7024,7 @@ addEventListener("keydown", e => {
     return;
   }
   if ([ "INPUT", "SELECT", "TEXTAREA" ].includes(e.target?.tagName) && !active) return;
-  if (k === "escape" || k === "p" || k === "k") {
+  if(k==="escape"&&!$("orbitSpeedMenu").hidden){e.preventDefault();setOrbitMenu(false);return;}if(k==="escape"||k==="p"||k==="k"){
     e.preventDefault();
     if (e.repeat) return;
     if (k === "k") {
@@ -7060,7 +7078,7 @@ addEventListener("keydown", e => {
   if ([ " ", "arrowup", "arrowdown", "arrowleft", "arrowright", "enter" ].includes(k)) e.preventDefault();
   if (orbitLock && active && [ "w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright", " " ].includes(k)) releaseOrbit();
   if (e.repeat) return;
-  if(k==="o")toggleOrbit();if(k==="i")toggleOrbitCruise();if(k==="u")toggleOrbitAvoid();
+  if(k==="o"||k==="i")toggleOrbitMenu();if(k==="u")toggleOrbitAvoid();
   if (k === "b") toggleBoostLatch();
   if (k === "enter" && !active) launch();
   if (k === "l" && !launched && !active) walkLaunch();
@@ -7254,8 +7272,10 @@ $("throttleUp").onclick = () => {
 
 $("boostLatch").onclick = toggleBoostLatch;
 
-$("orbitToggle").onclick=toggleOrbit;
-$("orbitCruiseToggle").onclick=toggleOrbitCruise;
+$("orbitCruiseToggle").onclick=toggleOrbitMenu;
+$("orbitSpeedExpand").onclick=toggleOrbitMenu;
+for(const b of $("orbitSpeedMenu").querySelectorAll("[data-orbit-speed]"))b.onclick=()=>selectOrbitSpeed(Number(b.dataset.orbitSpeed));
+document.addEventListener("pointerdown",e=>{if(!$("orbitSpeedMenu").hidden&&!$("orbitSelector").contains(e.target))setOrbitMenu(false);});
 $("orbitAvoidToggle").onclick=toggleOrbitAvoid;
 bindOrbitRudder("rudderLeft",-1);bindOrbitRudder("rudderRight",1);
 
