@@ -2051,9 +2051,10 @@ function orbitCruiseStep(p,dt){
   const o=orbitCruise,ctl=flightControls(),rudder=clamp((keys.e?1:0)-(keys.q?1:0)+rudderTouch,-1,1);
   const speed=orbitSpeed(p.y),B=basis(p.x,p.z),u=B[1];
   const pitchTarget=ctl.dive*(35*Math.PI/180),response=1-Math.exp(-dt*4);
-  o.pitch=mix(o.pitch,pitchTarget,response);o.bank=mix(o.bank,ctl.turn*(35*Math.PI/180),response);
+  o.pitch=mix(o.pitch,pitchTarget,response);o.bank=mix(o.bank,-ctl.turn*(35*Math.PI/180),response);
   // Q/E apply pure yaw. Normal bank steering remains available with A/D.
-  const yaw=p.yaw+(ctl.turn*.48+rudder*.65)*dt;
+  // Match the existing ground/flight handedness: positive right input decreases yaw.
+  const yaw=p.yaw-(ctl.turn*.48+rudder*.65)*dt;
   const t=norm(global([Math.sin(yaw),0,Math.cos(yaw)],B));
   const climb=-Math.sin(o.pitch)*speed;
   const wanted=orbitAvoidTarget(p,u,t,speed,climb);
