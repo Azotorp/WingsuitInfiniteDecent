@@ -1310,7 +1310,7 @@ function updateChunks(x, z, force = false, viewOnly = false) {
   leaves = desired;
   terrainWanted = new Set(wanted.keys());
   // Build the critical chain before drawing a standing player or close terrain; no invisible ground beneath them.
-  if (!viewOnly && !startTerrainWorker() && (force || clearance < 10 && player?.grounded && !player.sliding)) {
+  if (!viewOnly && !startTerrainWorker() && (clearance<3000&&(force||clearance<10&&player?.grounded&&!player.sliding))) {
     let chain = roots.find(n => containsUV(n, uv));
     while (chain && splits.has(chain.key)) {
       let cs = children(chain);
@@ -5784,31 +5784,20 @@ function openSettings() {
   buildSettings();
 }
 
-function closeSettings() {
-  if (!settingsOpen) return;
-  settingsScrollPositions.set(selectedSettingsCategory, $("settingsScroll").scrollTop);
-  settingsOpen = false;
-  document.documentElement.classList.remove("settings-mode");
-  document.body.classList.remove("settings-mode");
-  $("settings").hidden = true;
-  lockLandscape();
-  saveSettings();if(!player){if(worldBefore!==updateWorldKey())clearChunks();$("skyAltitude").value=cfg.startAltitudeKm;syncMenuUI();return;}if(worldBefore!==updateWorldKey()) {
-    clearChunks();
-    return prepareWorldMenu(false);
-  }
-  if (meshBefore !== [ cfg.terrainMesh, cfg.terrainTrees, cfg.oceanShading, cfg.distantDetail, cfg.terrainMeshDensity, cfg.treeSpacing, cfg.treeDistanceScale, cfg.forestDetail, cfg.terrainWorkerCount ].join(":")) {
-    clearChunks();
-    updateChunks(player.x, player.z, true);
-  } else if (lodBefore !== [ cfg.terrainPatchMultiplier, cfg.terrainPixelTarget ].join(":")) {
-    lastTerrainView = null;
-    updateChunks(player.x, player.z, true);
-  }
-  active=wasActive;if(active){ensurePilotForPlay();enterFullscreen();}
-  last = 0;
-  pathStamp = -Infinity;
-  clearTouch();
+function closeSettings(){
+  if(!settingsOpen)return;
+  settingsScrollPositions.set(selectedSettingsCategory,$("settingsScroll").scrollTop);
+  settingsOpen=false;document.documentElement.classList.remove("settings-mode");document.body.classList.remove("settings-mode");$("settings").hidden=true;
+  saveSettings();
+  const worldChanged=worldBefore!==updateWorldKey(),meshChanged=meshBefore!==[cfg.terrainMesh,cfg.terrainTrees,cfg.oceanShading,cfg.distantDetail,cfg.terrainMeshDensity,cfg.treeSpacing,cfg.treeDistanceScale,cfg.forestDetail,cfg.terrainWorkerCount].join(":"),lodChanged=lodBefore!==[cfg.terrainPatchMultiplier,cfg.terrainPixelTarget].join(":");
+  if(worldChanged){clearChunks();return prepareWorldMenu(false);}
+  if(!player){if(meshChanged||lodChanged)clearChunks();$("skyAltitude").value=cfg.startAltitudeKm;syncMenuUI();return;}
+  if(meshChanged){clearChunks();pendingTerrainRefresh=2;}
+  else if(lodChanged){lastTerrainView=null;pendingTerrainRefresh=Math.max(1,pendingTerrainRefresh);}
+  last=0;pathStamp=-Infinity;clearTouch();active=false;
+  if(wasActive)return resumeWithTerrain();
+  syncMenuUI();
 }
-
 let selectedSettingsCategory = "Planet & world", settingsSectionsOpen = new Map(), settingsScrollPositions = new Map();
 
 function settingsGroup(title) {
@@ -7505,7 +7494,7 @@ canvas.onpointercancel = canvas.onlostpointercapture = e => {
 // Startup and launch pipeline. No simulated progress: stages correspond to completed work.
 
 // Menu entry does not survey the planet, request model binaries or generate terrain.
-let loadingGame=false,startingFlight=false,worldPreparing=false,frameStarted=false,pilotLoadPromise=null,pilotRequestKey="";
+let loadingGame=false,startingFlight=false,worldPreparing=false,frameStarted=false,pilotLoadPromise=null,pilotRequestKey="";let pendingTerrainRefresh=0;
 function ensurePilotForPlay(){
   const key=[cfg.pilotUseGLB,cfg.pilotClassicMesh].join(":");
   if(!pilotLoadPromise||pilotRequestKey!==key){pilotRequestKey=key;pilotLoadPromise=loadPilot().catch(e=>console.warn("Pilot asset fallback",e));}
@@ -7553,7 +7542,7 @@ async function waitTerrain(title,start,end,nearGround){
 function prepareWorldMenu(boot=false){
   if(loadingGame)return;
   active=launched=crashed=startingFlight=worldPreparing=false;
-  player=undefined;last=0;clearTouch();
+  player=undefined;pendingTerrainRefresh=0;last=0;clearTouch();
   try{screen.orientation?.unlock?.();}catch(e){}
   $("msg").hidden=false;$("msg").querySelector("h1").textContent="Infinite Descent";
   $("msg").querySelector("p").textContent="Choose a summit, assisted rim launch or custom altitude. World assets load only when you start.";
@@ -7680,15 +7669,28 @@ async function beginFlight(mode,labKind){
 function prepareInvalidAltitude(message){
   loadingGame=startingFlight=worldPreparing=false;prepareWorldMenu(false);$("skyValidation").textContent=message;
 }
-function launch() {
-  if (loadingGame || settingsOpen) return;
-  if(launched||crashed){ensurePilotForPlay();launchPrepared();
-    lockLandscape();
-    return;
-  }
+async function resumeWithTerrain(){
+  if(loadingGame||!player)return;
+  ensurePilotForPlay();enterFullscreen();
+  if(pendingTerrainRefresh===2){
+    loadingGame=startingFlight=true;active=false;worldPreparing=false;
+    $("msg").hidden=true;syncMenuUI();
+    try{
+      loadingProgress("Resuming flight","Essential terrain","Applying terrain quality changes…",0);await nextPaint();
+      updateChunks(player.x,player.z,true);
+      await waitTerrain("Resuming flight",5,95,player.grounded||player.y-groundHeight(player.x,player.z)<3000);
+      loadingProgress("Resuming flight","Ready","Remaining detail streams in flight",100);await nextPaint();
+      $("loadingScreen").hidden=true;loadingGame=startingFlight=false;
+    }catch(e){loadingError(e);return;}
+  }else if(pendingTerrainRefresh===1)updateChunks(player.x,player.z,true);
+  pendingTerrainRefresh=0;
+  launchPrepared();last=0;lockLandscape();syncMenuUI();
+}
+function launch(){
+  if(loadingGame||settingsOpen)return;
+  if(launched||crashed)return resumeWithTerrain();
   return beginFlight("rim");
 }
-
 function walkLaunch() {
   return beginFlight("walk");
 }
