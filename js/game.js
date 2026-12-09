@@ -42,7 +42,7 @@ const $ = id => document.getElementById(id);
 
 const copyDefaults = () => JSON.parse(JSON.stringify(defaults));
 
-const settingsSchema = 3, settingsFormat = "Infinite Descent settings", settingsVersion = "0.16.4";
+const settingsSchema = 3, settingsFormat = "Infinite Descent settings", settingsVersion = "0.16.5";
 
 const MAX_CONFIG_SPEED = 29979245800, MAX_CONFIG_KMH = MAX_CONFIG_SPEED * 3.6;
 
@@ -4342,7 +4342,7 @@ function finishGroundDepth(w, h) {
 
 const groundDepthGLSL = groundDepthSupported ? "uniform sampler2D groundSceneDepth;uniform float groundDepthEnabled;uniform float groundLogFar;bool groundSample(vec4 v,vec2 offset,float depth){vec4 q=proj*(v+vec4(offset,0.,0.));vec2 uv=q.xy/q.w*.5+.5;if(q.w<=0.||uv.x<0.||uv.x>1.||uv.y<0.||uv.y>1.)return false;return texture2D(groundSceneDepth,uv).r>=depth;}bool groundVisible(vec4 v,float actualSize,float halfWidth){float bias=clamp(-v.z*.00015,.15,3.);float depth=log2(max(1.,1.-v.z-bias))/groundLogFar;float x=halfWidth*actualSize*.85;float y=actualSize;return groundSample(v,vec2(0.),depth)||groundSample(v,vec2(0.,.32*y),depth)||groundSample(v,vec2(0.,.99*y),depth)||groundSample(v,vec2(-x,.99*y),depth)||groundSample(v,vec2(x,.99*y),depth)||groundSample(v,vec2(-x,.32*y),depth)||groundSample(v,vec2(x,.32*y),depth);}" : "";
 
-const labelVS = "precision " + precision + " float;attribute vec3 center;attribute vec4 bounds;attribute vec2 uvRange;attribute float secondary;attribute vec2 corner;attribute float owners;uniform float tierOpacity[8];uniform float tierRange[8];uniform mat4 rot;uniform mat4 proj;uniform vec3 playerRel;uniform vec3 tileRel;uniform float size;uniform float pixelScale;uniform float maxPixels;uniform float fadeRange;uniform float groundPass;varying vec2 texUV;varying float dist;varying float readable;varying float shade;" + groundDepthGLSL + "void main(){float isGround=step(1.5,mod(secondary,4.));shade=mod(secondary,2.)>.5?.72:1.;vec3 p=center+tileRel;vec4 v=rot*vec4(p,1.);dist=length(p-playerRel);readable=smoothstep(4.,9.,size*pixelScale/max(.16,-v.z));float y=(corner.y+1.)*.5;texUV=vec2(mix(uvRange.x,uvRange.y,corner.x),1.-y);bool covered=false;if(owners>.5){for(int j=0;j<8;j++){float bit=mod(floor(owners/exp2(float(j))),2.);if(bit>.5&&tierOpacity[j]*max(0.,1.-dist/max(1.,tierRange[j]))>.003)covered=true;}}if(abs(isGround-groundPass)>.5||covered||dist>=fadeRange||v.z>-.12||readable<=0.){gl_Position=vec4(2.,2.,2.,1.);return;}float actualSize=min(size,maxPixels*max(.12,-v.z)/pixelScale);" + (groundDepthSupported ? "if(isGround>.5&&groundDepthEnabled>.5&&!groundVisible(v,actualSize,floor(secondary/4.)/16.)){gl_Position=vec4(2.,2.,2.,1.);return;}" : "") + "v.xy+=vec2(mix(bounds.x,bounds.y,corner.x),mix(bounds.z,bounds.w,y))*actualSize;gl_Position=proj*v;}";
+const labelVS = "precision " + precision + " float;attribute vec3 center;attribute vec4 bounds;attribute vec2 uvRange;attribute float secondary;attribute vec2 corner;attribute float owners;uniform float tierOpacity[8];uniform float tierRange[8];uniform mat4 rot;uniform mat4 proj;uniform vec3 playerRel;uniform vec3 tileRel;uniform float size;uniform float pixelScale;uniform float maxPixels;uniform float fadeRange;uniform float groundPass;varying vec2 texUV;varying float dist;varying float readable;varying float shade;" + groundDepthGLSL + "void main(){float isGround=step(1.5,mod(secondary,4.));shade=mod(secondary,2.)>.5?.72:1.;vec3 p=center+tileRel;vec4 v=rot*vec4(p,1.);dist=length(p-playerRel);readable=smoothstep(4.,9.,size*pixelScale/max(.16,-v.z));float y=(corner.y+1.)*.5;texUV=vec2(mix(uvRange.x,uvRange.y,corner.x),1.-y);float coverage=0.;if(owners>.5){for(int j=0;j<8;j++){float bit=mod(floor(owners/exp2(float(j))),2.);if(bit>.5){float fade=1.-smoothstep(.35,1.,dist/max(.001,tierRange[j]));coverage=max(coverage,smoothstep(.003,.04,tierOpacity[j]*fade));}}}readable*=1.-coverage;if(abs(isGround-groundPass)>.5||dist>=fadeRange||v.z>-.12||readable<=0.){gl_Position=vec4(2.,2.,2.,1.);return;}float actualSize=min(size,maxPixels*max(.12,-v.z)/pixelScale);" + (groundDepthSupported ? "if(isGround>.5&&groundDepthEnabled>.5&&!groundVisible(v,actualSize,floor(secondary/4.)/16.)){gl_Position=vec4(2.,2.,2.,1.);return;}" : "") + "v.xy+=vec2(mix(bounds.x,bounds.y,corner.x),mix(bounds.z,bounds.w,y))*actualSize;gl_Position=proj*v;}";
 
 const labelFS = "precision " + precision + " float;uniform sampler2D atlas;uniform vec3 color;uniform float fadeRange;uniform float nearRange;uniform float opacity;varying vec2 texUV;varying float dist;varying float readable;varying float shade;void main(){vec4 tex=texture2D(atlas,texUV);float a=tex.a*opacity*readable*(1.-smoothstep(0.,1.,clamp((dist-nearRange)/max(.001,fadeRange-nearRange),0.,1.)));if(a<.003)discard;gl_FragColor=vec4(color*tex.r*shade,a);}";
 
@@ -4450,6 +4450,10 @@ gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(corners.flat()), gl.STATIC_DRAW)
 
 function gridStride(range) {
   return range > 36 ? 10 : range > 24 ? 5 : range > 12 ? 2 : 1;
+}
+
+function gridLabelRadiusCells(stride, ground) {
+  return (ground ? 4 : 3) * stride;
 }
 
 function gridLabelsVisible(i) {
@@ -4659,7 +4663,8 @@ function buildGrid(i, p, g = gridBuffers[i], groundOnly = false, requested = gri
       yl,
       yh
     } of layers) for (let x of xs) for (let z of zs) {
-      if (Math.abs(x) > 4 * sp || Math.abs(z) > 4 * sp) continue;
+      const labelExtent = gridLabelRadiusCells(sp, groundOnly) + Math.ceil(anchor / 2) + sp;
+      if (Math.abs(x) > labelExtent || Math.abs(z) > labelExtent) continue;
       let colKey = x + "," + z, col = columns.get(colKey);
       if (!col) {
         let xx = (ix + x) * step, zz = (iz + z) * step, B = basis(xx, zz);
@@ -4677,7 +4682,7 @@ function buildGrid(i, p, g = gridBuffers[i], groundOnly = false, requested = gri
       if (groundOnly && (!split || Math.abs(x) >= inner || Math.abs(z) >= inner)) col.ground = true;
       if (groundOnly) continue;
       for (let y of ys) {
-        if (Math.abs(y) > 4 * sp || y <= yl || y >= yh || x === xs[0] || x === xs.at(-1) || z === zs[0] || z === zs.at(-1) || split && Math.abs(y) <= inner) continue;
+        if (Math.abs(y) > labelExtent || y <= yl || y >= yh || x === xs[0] || x === xs.at(-1) || z === zs[0] || z === zs.at(-1) || split && Math.abs(y) <= inner) continue;
         col.levels.add((iy + y) * step);
       }
     }
@@ -4709,7 +4714,7 @@ function buildGrid(i, p, g = gridBuffers[i], groundOnly = false, requested = gri
         zz,
         B
       } = col, c = sub(mul(B[1], R + h), g.origin);
-      if (!groundOnly && Math.hypot(...c) > range * step * 2.2) return;
+      if (!groundOnly && Math.hypot(...c) > (range + anchor + 1) * step * 2.2) return;
       let key = gridLabelKey(xx, zz, alt, ground), start = labels.length / labelFloats, coords = gridAltitudeText(alt, ground);
       // Airborne: the vertex is exactly in the gap between absolute and
       // relative text. Ground contact: keep both rows above the terrain so
@@ -4902,6 +4907,10 @@ function drawGrid(p, eye, rot, proj, w, h, zoom = 1) {
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   gl.depthMask(false);
+  function labelFar(entry) {
+    const step = gridSizes[entry.i], stride = entry.g.stride || 1;
+    return Math.min(entry.far, gridLabelRadiusCells(stride, entry.ground) * step);
+  }
   function tierWeights(entry) {
     return gridSizes.map((_, j) => entries.find(e => e.buffers === entry.buffers && e.i === j)?.opacity || 0);
   }
@@ -4983,12 +4992,13 @@ function drawGrid(p, eye, rot, proj, w, h, zoom = 1) {
         const opacity = clamp(e.opacity * cfg.labelOpacityMultiplier, 0, 1);
         if (opacity < .003) continue;
         gl.uniform1fv(lp.u["tierOpacity[0]"], tierWeights(e).map((v, j) => gridLabelsVisible(j) ? clamp(v * cfg.labelOpacityMultiplier, 0, 1) : 0));
-        gl.uniform1fv(lp.u["tierRange[0]"], gridSizes.map((step, j) => entries.find(q => q.buffers === e.buffers && q.i === j)?.far || step));
+        gl.uniform1fv(lp.u["tierRange[0]"], gridSizes.map((step, j) => (()=>{const q=entries.find(q => q.buffers === e.buffers && q.i === j);return q ? labelFar(q) : step})()));
         gl.uniform3fv(lp.u.playerRel, e.rel);
         gl.uniform3fv(lp.u.tileRel, sub(g.origin, eye));
         gl.uniform1f(lp.u.size, gridSizes[i] * .075);
-        gl.uniform1f(lp.u.fadeRange, e.far);
-        gl.uniform1f(lp.u.nearRange, e.near);
+        const labelRange = labelFar(e);
+        gl.uniform1f(lp.u.fadeRange, labelRange);
+        gl.uniform1f(lp.u.nearRange, Math.min(e.near, labelRange * .35));
         gl.uniform1f(lp.u.opacity, opacity);
         gl.uniform3fv(lp.u.color, gridColor(i));
         gl.bindBuffer(gl.ARRAY_BUFFER, g.label);
