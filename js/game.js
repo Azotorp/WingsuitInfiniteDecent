@@ -42,7 +42,7 @@ const $ = id => document.getElementById(id);
 
 const copyDefaults = () => JSON.parse(JSON.stringify(defaults));
 
-const settingsSchema = 3, settingsFormat = "Infinite Descent settings", settingsVersion = "0.16.2";
+const settingsSchema = 3, settingsFormat = "Infinite Descent settings", settingsVersion = "0.16.3";
 
 const MAX_CONFIG_SPEED = 29979245800, MAX_CONFIG_KMH = MAX_CONFIG_SPEED * 3.6;
 
@@ -700,7 +700,7 @@ if(forest>.003){vec4 canopy=terrainTex(surfacePos,w,256.);float canopyShade=(can
 if(d<4000.){vec4 nearTex=terrainTex(surfacePos,w,16.);float nearFade=1.-smoothstep(450.,4000.,d);detail+=(nearTex.r-.5)*.42*nearFade*(1.-forest*.7)*(1.-snow*.5);}
 detail=clamp(1.+detail*textureStrength*(1.-water*.95),.32,1.65);albedo*=detail;}
 float light=.34+.66*max(0.,dot(N,sun));vec3 lit=albedo*light+albedo*vec3(.035,.055,.075)*max(0.,N.y);
-if(fogOn>.5&&d>.01){vec3 ray=normalize(world-eye);float column=atmosphereColumn(ray,d/max(1.,fogDistance));vec3 extinction=exp(-column*vec3(.095,.20,.42));lit=lit*extinction+scatterDepth(column,ray,sun)*.78;}gl_FragColor=vec4(clamp(lit,0.,1.),1.); `;
+if(fogOn>.5&&d>.01){vec3 ray=normalize(world-eye);float column=atmosphereColumn(ray,d/max(1.,fogDistance));vec3 extinction=exp(-column*vec3(.095,.20,.42));lit=lit*extinction+scatterDepth(column,ray,sun)*.78;}gl_FragColor=vec4(clamp(lit,0.,1.),1.);}`;
 
 function shader(type, src) {
   if (logDepth && type === gl.VERTEX_SHADER && src.includes("gl_Position") && !src.includes("uv=a;")) {
