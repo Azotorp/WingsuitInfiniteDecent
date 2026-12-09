@@ -822,7 +822,7 @@ function makeSurface() {
   return tex;
 }
 
-const surfaceTex = makeSurface();
+let surfaceTex=null; function ensureSurface(){if(!surfaceTex)surfaceTex=makeSurface();}
 
 gl.uniform1i(loc.tex, 0);
 
@@ -1526,8 +1526,7 @@ function clearChunks() {
   for (let g of allGridBuffers) g.key = "";
 }
 
-function reset() {
-  terrainView = null;
+function reset(generateTerrain=true){terrainView=null;
   lastTerrainView = null;
   lastTerrainViewAt = 0;
   airAccumulator = 0;
@@ -1584,8 +1583,7 @@ function reset() {
   active = false;
   crashed = false;
   launched = false;
-  updateChunks(x, z, true);
-  $("msg").hidden = false;
+if(generateTerrain)updateChunks(x,z,true); $("msg").hidden=false;
   $("msg").querySelector("h1").textContent = "Infinite Descent";
   $("msg").querySelector("p").textContent = "Planet laboratory · " + formatDistance(cfg.maxHeight) + " terrain ceiling. Walk summit to take off using your own momentum, or use assisted rim launch for a quick-flight test.";
   $("launch").textContent = "Assisted rim launch";
@@ -3766,23 +3764,22 @@ function pilotAssetDB(mode, buffer) {
   });
 }
 
-async function loadPilot() {
-  let legacy = loadLegacyPilot();
-  try {
-    let local = await pilotAssetDB("readonly").catch(() => null);
-    if (local) await installPilotGLB(local); else {
-      let response = await fetch("./assets/wingsuit-flyer.glb?v=1");
-      if (!response.ok) throw Error("GLB not packaged yet");
-      await installPilotGLB(await response.arrayBuffer());
-    }
-  } catch (e) {
-    importedPilotStatus = "Select wingsuit-flyer.glb below to import the exact uploaded model";
-    console.warn("GLB:", e);
-  }
-  await legacy;
+async function loadPilot(){
+  if(cfg.pilotUseGLB){
+    if(importedPilot){updatePilotStatus();return;}
+    try{
+      const local=await pilotAssetDB("readonly").catch(()=>null);
+      if(local)await installPilotGLB(local);
+      if(!importedPilot){
+        const response=await fetch("./assets/wingsuit-flyer.glb?v=1");
+        if(!response.ok)throw Error("GLB not packaged yet");
+        await installPilotGLB(await response.arrayBuffer());
+      }
+    }catch(e){importedPilotStatus="Packaged GLB unavailable · reference fallback";console.warn("GLB:",e);}
+    if(!importedPilot && cfg.pilotClassicMesh && !pilotAsset)await loadLegacyPilot();
+  }else if(cfg.pilotClassicMesh && !pilotAsset)await loadLegacyPilot();
   updatePilotStatus();
 }
-
 async function importPilotFile(file) {
   if (!file) return;
   try {
@@ -4046,6 +4043,7 @@ function cloudFramebuffer(w, h) {
 }
 
 function drawClouds(eye, target, aspect, fov, up, B, we) {
+  if(!active&&startingFlight&&player?.y>30000)return;
   if (!cfg.clouds || cfg.cloudCoverage <= 0 || !logDepth || precision !== "highp" || cfg.terminalMode === "vacuum" || cloudProgram === false) return;
   if (!cloudProgram) {
     try {
@@ -5668,7 +5666,7 @@ function render(dt = 0) {
   gl.uniform1f(loc.fogDistance, atmosphere.H);
   gl.uniform1f(loc.fog, atmosphere.density > 0 ? 1 : 0);
   gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D, surfaceTex);
+  ensureSurface();gl.bindTexture(gl.TEXTURE_2D,surfaceTex);
   gl.uniform1i(loc.tex, 0);
   gl.uniform1f(loc.material, cfg.terrainMaterials ? 1 : 0);
   gl.uniform1f(loc.textureStrength, cfg.landscapeTextureStrength);
@@ -5734,6 +5732,7 @@ function syncMenuUI() {
   const open = !active || settingsOpen || loadingGame;
   document.body.classList.toggle("game-menu", open);
   document.documentElement.classList.toggle("game-menu", open);
+  $("pause").hidden=!launched;
   if (open) {
     $("menuModelStatus").textContent = $("modelStatus").textContent;
     $("menuPerfStatus").textContent = $("perfStatus").textContent;
@@ -5749,10 +5748,10 @@ function frame(t) {
     flightTick(dt);
     updatePilotPose(player, dt);
   }
-  if (player && !worldPreparing && !settingsOpen && !portraitBlocked()) render(dt);
+  if(player&&(active||startingFlight)&&!worldPreparing&&!settingsOpen&&!portraitBlocked())render(dt);
   perfFrames++;
   perfCPU += performance.now() - start;
-  if (!perfLast) perfLast = t;
+  if(!player){perfFrames=0;perfCPU=0;perfLast=t;requestAnimationFrame(frame);return;}if(!perfLast)perfLast=t;
   if (t - perfLast >= 1e3) {
     $("perfStatus").textContent = (perfFrames * 1e3 / (t - perfLast)).toFixed(0) + " FPS · CPU " + (perfCPU / perfFrames).toFixed(1) + " ms · mesh queue " + queue.length + " · " + (terrainWorkers.length ? terrainWorkers.length + " workers" : "sync") + " · " + Math.round(terrainDrawTriangles / 1e3) + "k tris · " + terrainDrawTrees + " trees" + " / " + (gridInstancing ? "GPU instanced" : "GPU ribbons") + " · LOD " + cfg.terrainPixelTarget.toFixed(1) + " px target · " + terrainDrawPatches + " patches · LOD budget " + leaves.length + "/" + terrainBudget().cap + " · " + Math.round(terrainEstimatedBytes / 1048576) + " MiB est" + (terrainBudgetLimited ? " (memory limited)" : "") + " · " + Math.round(Array.from(chunks.values()).reduce((sum, m) => sum + (m.geometryBytes || 0), 0) / 1048576) + " MiB mesh buffers · " + terrainCompleted.length + " upload pending" + (cfg.prediction && launched && !player.grounded && !crashed ? " · forecast " + (pathRefreshCount * 1e3 / (t - perfLast)).toFixed(0) + " Hz / " + pathComputeMs.toFixed(1) + " ms" : "");
     pathRefreshCount = 0;
@@ -5793,8 +5792,7 @@ function closeSettings() {
   document.body.classList.remove("settings-mode");
   $("settings").hidden = true;
   lockLandscape();
-  saveSettings();
-  if (worldBefore !== updateWorldKey()) {
+  saveSettings();if(!player){if(worldBefore!==updateWorldKey())clearChunks();$("skyAltitude").value=cfg.startAltitudeKm;syncMenuUI();return;}if(worldBefore!==updateWorldKey()) {
     clearChunks();
     return prepareWorldMenu(false);
   }
@@ -5805,8 +5803,7 @@ function closeSettings() {
     lastTerrainView = null;
     updateChunks(player.x, player.z, true);
   }
-  active = wasActive;
-  if (active) enterFullscreen();
+  active=wasActive;if(active){ensurePilotForPlay();enterFullscreen();}
   last = 0;
   pathStamp = -Infinity;
   clearTouch();
@@ -5950,10 +5947,8 @@ function organizeSettings() {
   scroll.scrollTop = settingsScrollPositions.get(selectedSettingsCategory) || 0;
 }
 
-async function startFlightLab(kind) {
-  if (!settingsOpen) return;
-  await closeSettings();
-  if (loadingGame || !player) return;
+async function startFlightLab(kind){if(!settingsOpen)return;await closeSettings();if(loadingGame)return;return beginFlight("lab",kind);}
+function spawnFlightLab(kind){
   // Find a reproducible low-altitude location to give the pilot room to recover.
   const R = radius();
   let x = player.x, z = player.z, h = groundHeight(x, z);
@@ -7093,20 +7088,7 @@ $("pause").onclick = pause;
 
 $("quickPause").onclick = pause;
 
-function restartWorld() {
-  if (loadingGame) return;
-  if (cfg.randomOnRestart) {
-    cfg.seed = Math.floor(Math.random() * 2147483647);
-    clearChunks();
-    saveSettings();
-    return prepareWorldMenu(false);
-  }
-  reset();
-  try {
-    screen.orientation?.unlock?.();
-  } catch (e) {}
-}
-
+function restartWorld(){if(loadingGame)return;if(cfg.randomOnRestart){cfg.seed=Math.floor(Math.random()*2147483647);saveSettings();clearChunks();}return prepareWorldMenu(false);}
 $("restart").onclick = restartWorld;
 
 $("walkLaunch").onclick = walkLaunch;
@@ -7522,129 +7504,68 @@ canvas.onpointercancel = canvas.onlostpointercapture = e => {
 };
 // Startup and launch pipeline. No simulated progress: stages correspond to completed work.
 
-let loadingGame = false, startingFlight = false, worldPreparing = false, frameStarted = false, pilotLoadPromise = null;
-
-function loadingProgress(title, stage, detail, percent = null) {
-  const screen = $("loadingScreen"), bar = $("loadBar");
-  screen.hidden = false;
-  $("loadTitle").textContent = title;
-  $("loadStage").textContent = stage;
-  $("loadDetail").textContent = detail;
-  if (percent === null) {
-    bar.removeAttribute("value");
-    $("loadPercent").textContent = "—";
-  } else {
-    const v = clamp(percent, 0, 100);
-    bar.value = v;
-    $("loadPercent").textContent = Math.floor(v) + "%";
+// Menu entry does not survey the planet, request model binaries or generate terrain.
+let loadingGame=false,startingFlight=false,worldPreparing=false,frameStarted=false,pilotLoadPromise=null,pilotRequestKey="";
+function ensurePilotForPlay(){
+  const key=[cfg.pilotUseGLB,cfg.pilotClassicMesh].join(":");
+  if(!pilotLoadPromise||pilotRequestKey!==key){pilotRequestKey=key;pilotLoadPromise=loadPilot().catch(e=>console.warn("Pilot asset fallback",e));}
+  return pilotLoadPromise;
+}
+function loadingProgress(title,stage,detail,percent=null){
+  const screen=$("loadingScreen"),bar=$("loadBar");screen.hidden=false;
+  $("loadTitle").textContent=title;$("loadStage").textContent=stage;$("loadDetail").textContent=detail;
+  if(percent===null){bar.removeAttribute("value");$("loadPercent").textContent="—";}
+  else{const v=clamp(percent,0,100);bar.value=v;$("loadPercent").textContent=Math.floor(v)+"%";}
+}
+const nextPaint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+function loadingError(e){
+  loadingGame=startingFlight=worldPreparing=false;active=false;launched=false;
+  $("loadingScreen").hidden=true;$("msg").hidden=false;
+  $("walkLaunch").hidden=false;$("skyStart").hidden=false;$("launch").textContent="Assisted rim launch";
+  $("error").style.display="block";$("error").textContent="Loading failed: "+(e?.message||String(e));console.error(e);syncMenuUI();
+}
+async function generateSummit(title,start,end){
+  const work=findSummitSteps();let slice=performance.now();
+  for(;;){const result=work.next();if(result.done)return result.value;
+    loadingProgress(title,"Planet calibration",result.value.detail,start+(end-start)*result.value.fraction);
+    if(performance.now()-slice>=8){await nextPaint();slice=performance.now();}
   }
 }
-
-const nextPaint = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-
-function loadingError(e) {
-  loadingGame = startingFlight = worldPreparing = false;
-  active = false;
-  $("loadingScreen").hidden = true;
-  $("error").style.display = "block";
-  $("error").textContent = "Loading failed: " + (e?.message || String(e));
-  console.error(e);
+function essentialTerrainKeys(nearGround){
+  const keys=new Set(roots.map(n=>n.key));
+  if(!nearGround||!player)return keys;
+  const uv=cubeUV(radial(player.x,player.z));let n=roots.find(n=>containsUV(n,uv));
+  while(n&&splitKeys.has(n.key)){const cs=children(n);for(const c of cs)keys.add(c.key);n=cs.find(c=>containsUV(c,uv));}
+  return keys;
 }
-
-async function generateSummit(title, start, end) {
-  const work = findSummitSteps();
-  for (;;) {
-    const result = work.next();
-    if (result.done) return result.value;
-    loadingProgress(title, "Planet generation", result.value.detail, start + (end - start) * result.value.fraction);
+async function waitTerrain(title,start,end,nearGround){
+  const began=performance.now();let best=0;await nextPaint();
+  for(;;){
+    const critical=essentialTerrainKeys(nearGround);let ready=0;for(const k of critical)if(chunks.has(k))ready++;
+    const total=critical.size,remaining=Math.max(0,terrainWanted.size-Array.from(terrainWanted).filter(k=>chunks.has(k)).length);
+    const f=total?ready/total:0;best=Math.max(best,f);
+    loadingProgress(title,"Essential terrain",ready+" / "+total+" essential patches · "+remaining+" patches queued for streaming",start+(end-start)*best);
+    if(roots.length===6&&total&&ready===total)return;
+    if(performance.now()-began>60000)throw Error("Essential terrain did not become ready. Retry launch or reduce terrain quality.");
     await nextPaint();
   }
 }
-
-function terrainBaseReady() {
-  if (roots.length !== 6 || !roots.every(n => chunks.has(n.key))) return false;
-  if (!player?.grounded) return true;
-  const uv = cubeUV(radial(player.x, player.z));
-  let n = roots.find(n => containsUV(n, uv));
-  while (n && splitKeys.has(n.key)) {
-    const cs = children(n);
-    if (!cs.every(c => chunks.has(c.key))) return false;
-    n = cs.find(c => containsUV(c, uv));
-  }
-  return true;
-}
-
-async function waitTerrain(title, start, end) {
-  const began = performance.now();
-  let ready = 0, total = 0;
-  // Allow the first camera-specific LOD request to replace the initial distance-only request.
-  await nextPaint();
-  for (;;) {
-    total = terrainWanted.size;
-    ready = 0;
-    for (const key of terrainWanted) if (chunks.has(key)) ready++;
-    const fraction = total ? ready / total : 0;
-    loadingProgress(title, "Terrain meshes", ready + " / " + total + " requested patches ready", start + (end - start) * fraction);
-    if (total && ready === total) return true;
-    // Root meshes and the critical player chain are prioritized by the worker queue.
-    // If secondary detail takes too long, let it stream during play rather than deadlocking startup.
-    if (performance.now() - began > 12e3 && terrainBaseReady()) {
-      loadingProgress(title, "Terrain meshes", "Base terrain ready · remaining detail will stream", end);
-      return false;
-    }
-    await nextPaint();
-  }
-}
-
-async function prepareWorldMenu(boot = false) {
-  if (loadingGame) return;
-  loadingGame = worldPreparing = true;
-  startingFlight = false;
-  active = false;
-  try {
-    screen.orientation?.unlock?.();
-  } catch (e) {}
+function prepareWorldMenu(boot=false){
+  if(loadingGame)return;
+  active=launched=crashed=startingFlight=worldPreparing=false;
+  player=undefined;last=0;clearTouch();
+  try{screen.orientation?.unlock?.();}catch(e){}
+  $("msg").hidden=false;$("msg").querySelector("h1").textContent="Infinite Descent";
+  $("msg").querySelector("p").textContent="Choose a summit, assisted rim launch or custom altitude. World assets load only when you start.";
+  $("launch").textContent="Assisted rim launch";$("walkLaunch").hidden=false;$("skyStart").hidden=false;
+  $("pause").hidden=true;$("pause").textContent="Resume";
+  $("skyAltitude").value=cfg.startAltitudeKm;$("skyValidation").textContent="";
+  $("loadingScreen").hidden=true;$("error").style.display="none";
+  if(!pilotLoadPromise&&!importedPilot&&!pilotAsset)$("modelStatus").textContent="Pilot assets deferred until launch";
+  $("perfStatus").textContent="Menu · terrain streaming paused";
+  if(!frameStarted){frameStarted=true;requestAnimationFrame(frame);}
   syncMenuUI();
-  $("msg").hidden = true;
-  const title = boot ? "Preparing game" : "Preparing planet";
-  try {
-    loadingProgress(title, "Initialization", boot ? "Loading wingsuit assets…" : "Applying world configuration…", 0);
-    await nextPaint();
-    if (boot) {
-      pilotLoadPromise = loadPilot();
-      pilotLoadPromise.catch(e => console.warn("Pilot asset fallback", e));
-    }
-    await generateSummit(title, 5, 60);
-    loadingProgress(title, "Terrain generation", "Creating planet roots and the summit surroundings…", 60);
-    await nextPaint();
-    reset();
-    worldPreparing = false;
-    $("msg").hidden = true;
-    if (!frameStarted) {
-      frameStarted = true;
-      requestAnimationFrame(frame);
-    }
-    const complete = await waitTerrain(title, 65, 95);
-    if (boot) {
-      loadingProgress(title, "Assets", "Finishing wingsuit assets (fallback available)…", null);
-      let timer;
-      await Promise.race([ pilotLoadPromise.catch(e => console.warn("Pilot asset fallback", e)), new Promise(resolve => {
-        timer = setTimeout(resolve, 8e3);
-      }) ]);
-      clearTimeout(timer);
-    }
-    loadingProgress(title, "Ready", complete ? "World and initial terrain ready" : "World ready · terrain detail streams as you move", 100);
-    await nextPaint();
-    $("loadingScreen").hidden = true;
-    $("msg").hidden = false;
-    loadingGame = false;
-    last = 0;
-    syncMenuUI();
-  } catch (e) {
-    loadingError(e);
-  }
 }
-
 function altitudeRequest(value, ground) {
   const km = Number(value);
   if (!Number.isFinite(km) || km < .001 || km > 1e6) return {
@@ -7721,55 +7642,47 @@ function spawnAltitude(y) {
   updateChunks(x, z, true);
 }
 
-async function beginFlight(mode) {
-  if (loadingGame || settingsOpen || !player) return;
-  let altitude = null;
-  if (mode === "sky") {
-    const request = altitudeRequest($("skyAltitude").value, groundHeight(player.x, player.z));
-    if (request.error) {
-      $("skyValidation").textContent = request.error;
-      return;
-    }
-    $("skyValidation").textContent = "";
-    altitude = request.y;
-    cfg.startAltitudeKm = request.km;
-    saveSettings();
+async function beginFlight(mode,labKind){
+  if(loadingGame||settingsOpen)return;
+  let altitude=null;
+  if(mode==="sky"){
+    const km=Number($("skyAltitude").value);
+    if(!Number.isFinite(km)||km<.001||km>1e6){$("skyValidation").textContent="Enter an altitude from 0.001 to 1,000,000 km.";return;}
+    altitude=km*1000;cfg.startAltitudeKm=km;saveSettings();$("skyValidation").textContent="";
   }
-  loadingGame = startingFlight = true;
-  active = false;
-  syncMenuUI();
-  enterFullscreen();
-  $("msg").hidden = true;
-  const title = mode === "sky" ? "Preparing free fall" : mode === "walk" ? "Preparing summit" : "Preparing rim launch";
-  try {
-    loadingProgress(title, "Spawn preparation", mode === "sky" ? "Positioning pilot at " + formatDistance(altitude) + " above sea level…" : mode === "walk" ? "Preparing summit standing position…" : "Finding an assisted launch point…", 0);
+  loadingGame=startingFlight=worldPreparing=true;active=false;
+  syncMenuUI();enterFullscreen();$("msg").hidden=true;$("error").style.display="none";
+  const title=mode==="sky"?"Preparing free fall":mode==="walk"?"Preparing summit":mode==="lab"?"Preparing flight lab":"Preparing rim launch";
+  try{
+    loadingProgress(title,"Initialization","Loading selected pilot and preparing planet…",0);
     await nextPaint();
-    if (mode === "sky") spawnAltitude(altitude); else if (mode === "walk") walkLaunchPrepared(); else launchPrepared();
-    active = false;
-    loadingProgress(title, "Terrain meshes", "Preparing the initial view…", 15);
-    await nextPaint();
-    const complete = await waitTerrain(title, 20, 95);
-    loadingProgress(title, "Ready", complete ? "Ready to fly" : "Ready · distant terrain detail will stream", 100);
-    await nextPaint();
-    $("walkLaunch").hidden = true;
-    $("skyStart").hidden = true;
-    $("msg").hidden = true;
-    $("loadingScreen").hidden = true;
-    loadingGame = startingFlight = false;
-    clearTouch();
-    active = launched = true;
-    last = 0;
-    lockLandscape();
-    syncMenuUI();
-  } catch (e) {
-    loadingError(e);
-  }
+    ensureSurface();const pilot=ensurePilotForPlay();
+    await generateSummit(title,5,35);
+    reset(false);$("msg").hidden=true;
+    if(mode==="sky"){
+      const request=altitudeRequest(altitude/1000,groundHeight(player.x,player.z));
+      if(request.error){prepareInvalidAltitude(request.error);return;}
+      spawnAltitude(altitude);
+    }else if(mode==="walk"){walkLaunchPrepared();}
+    else if(mode==="lab"){spawnFlightLab(labKind);}
+    else launchPrepared();
+    active=false;worldPreparing=false;
+    const nearGround=mode==="walk"||mode==="rim"||player.y-groundHeight(player.x,player.z)<3000;
+    loadingProgress(title,"Essential terrain",nearGround?"Preparing the local landing and launch terrain…":"Preparing coarse planetary surface…",40);
+    await waitTerrain(title,40,85,nearGround);
+    loadingProgress(title,"Pilot model","Finishing selected pilot (reference fallback available)…",90);
+    let timer;await Promise.race([pilot,new Promise(resolve=>{timer=setTimeout(resolve,3000);})]);clearTimeout(timer);
+    loadingProgress(title,"Ready","Ready to play · remaining terrain detail streams in flight",100);await nextPaint();
+    $("walkLaunch").hidden=true;$("skyStart").hidden=true;$("msg").hidden=true;$("loadingScreen").hidden=true;
+    loadingGame=startingFlight=worldPreparing=false;clearTouch();active=launched=true;last=0;lockLandscape();syncMenuUI();
+  }catch(e){loadingError(e);}
 }
-
+function prepareInvalidAltitude(message){
+  loadingGame=startingFlight=worldPreparing=false;prepareWorldMenu(false);$("skyValidation").textContent=message;
+}
 function launch() {
   if (loadingGame || settingsOpen) return;
-  if (launched || crashed) {
-    launchPrepared();
+  if(launched||crashed){ensurePilotForPlay();launchPrepared();
     lockLandscape();
     return;
   }
