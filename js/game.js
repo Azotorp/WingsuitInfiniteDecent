@@ -688,7 +688,7 @@ const vs = `precision ${precision} float;attribute vec3 p;attribute vec3 n;attri
 const fs = `precision ${precision} float;varying vec3 col;varying vec3 world;varying vec3 normal;varying vec3 surfacePos;varying vec3 surfaceNormal;varying float d;varying float forestCoverage;uniform vec3 eye;uniform float fogOn;uniform float fogDistance;uniform float material;uniform float textureStrength;uniform sampler2D surfaceTex;
 ${atmosphereGLSL}
 vec4 terrainTex(vec3 q,vec3 w,float scale){q/=scale;return texture2D(surfaceTex,q.zy)*w.x+texture2D(surfaceTex,q.xz)*w.y+texture2D(surfaceTex,q.xy)*w.z;}
-void main(){vec3 N=normalize(normal),sun=normalize(vec3(-.65,.78,-.4));vec3 albedo=col;float detail=1.;
+void main(){vec3 N=normalize(normal),sun=vec3(0.,1.,0.);vec3 albedo=col;float detail=1.;
 if(material>.5&&textureStrength>.001){vec3 w=pow(abs(normalize(surfaceNormal)),vec3(5.));w/=max(.001,w.x+w.y+w.z);
 vec4 regional=terrainTex(surfacePos,w,8192.),slopeTex=terrainTex(surfacePos,w,1024.);
 float green=clamp((col.g-col.r)*10.,0.,1.),snow=smoothstep(.60,.87,col.r),water=smoothstep(.08,.20,col.b-col.r)*(1.-green),forest=clamp(forestCoverage,0.,1.);
@@ -1068,6 +1068,7 @@ function makePatchData(n) {
   return mesh;
 }
 
+let terrainGridRevision=0;
 function uploadPatch(data) {
   let {
     v,
@@ -1078,6 +1079,11 @@ function uploadPatch(data) {
   const m = Object.assign(upload(v, ix), meta, {
     geometryBytes: v.byteLength + ix.byteLength + forestMask.byteLength
   });
+  // Keep only rendered ground vertex positions, never tree or skirt geometry.
+  const vertices=(m.steps+1)**2;
+  m.gridGroundPositions=new Float32Array(vertices*3);
+  for(let i=0;i<vertices;i++) for(let j=0;j<3;j++) m.gridGroundPositions[i*3+j]=v[i*9+j];
+  terrainGridRevision++;
   m.forestBuffer = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, m.forestBuffer);
   gl.bufferData(gl.ARRAY_BUFFER, forestMask, gl.STATIC_DRAW);
@@ -1296,6 +1302,7 @@ function updateChunks(x, z, force = false, viewOnly = false) {
   }
   terrainEstimatedBytes = requestedBytes;
   terrainBudgetLimited = budgetLimited;
+  if(splitKeys.size!==splits.size || [...splits].some(k=>!splitKeys.has(k))) terrainGridRevision++;
   splitKeys = splits;
   leaves = desired;
   terrainWanted = new Set(wanted.keys());
@@ -3680,7 +3687,7 @@ function mintGroundMin(rig, fold) {
 
 function pilotGLBProgram() {
   if (importedPilotProgram) return importedPilotProgram;
-  let v = `precision ${precision} float;attribute vec3 p;attribute vec3 n;attribute vec2 texcoord;attribute vec3 foldedP;attribute vec3 foldedN;attribute vec4 joints;attribute vec4 weights;uniform mat4 bones[11];uniform float fold;uniform mat4 vp;uniform mat3 modelBasis;uniform vec3 modelOffset;uniform vec3 pivot;uniform float modelScale;varying vec3 normal;varying vec2 uv;void main(){uv=texcoord;mat4 skin=weights.x*bones[int(joints.x)]+weights.y*bones[int(joints.y)]+weights.z*bones[int(joints.z)]+weights.w*bones[int(joints.w)];vec3 pos=mix(p,(skin*vec4(foldedP,1.)).xyz,fold);vec3 nn=mix(n,(skin*vec4(foldedN,0.)).xyz,fold);normal=modelBasis*nn;gl_Position=vp*vec4(modelBasis*((pos-pivot)*modelScale)+modelOffset,1.);}`, f = `precision ${precision} float;varying vec3 normal;varying vec2 uv;uniform sampler2D albedo;void main(){vec3 c=texture2D(albedo,uv).rgb,N=normalize(normal);float light=.48+.52*max(0.,dot(N,normalize(vec3(-.65,.78,-.4))));gl_FragColor=vec4(c*light,1.);}`;
+  let v = `precision ${precision} float;attribute vec3 p;attribute vec3 n;attribute vec2 texcoord;attribute vec3 foldedP;attribute vec3 foldedN;attribute vec4 joints;attribute vec4 weights;uniform mat4 bones[11];uniform float fold;uniform mat4 vp;uniform mat3 modelBasis;uniform vec3 modelOffset;uniform vec3 pivot;uniform float modelScale;varying vec3 normal;varying vec2 uv;void main(){uv=texcoord;mat4 skin=weights.x*bones[int(joints.x)]+weights.y*bones[int(joints.y)]+weights.z*bones[int(joints.z)]+weights.w*bones[int(joints.w)];vec3 pos=mix(p,(skin*vec4(foldedP,1.)).xyz,fold);vec3 nn=mix(n,(skin*vec4(foldedN,0.)).xyz,fold);normal=modelBasis*nn;gl_Position=vp*vec4(modelBasis*((pos-pivot)*modelScale)+modelOffset,1.);}`, f = `precision ${precision} float;varying vec3 normal;varying vec2 uv;uniform sampler2D albedo;void main(){vec3 c=texture2D(albedo,uv).rgb,N=normalize(normal);float light=.48+.52*max(0.,dot(N,vec3(0.,1.,0.)));gl_FragColor=vec4(c*light,1.);}`;
   return importedPilotProgram = locations(makeProgram(v, f), [ "p", "n", "texcoord", "foldedP", "foldedN", "joints", "weights" ], [ "vp", "modelBasis", "modelOffset", "pivot", "modelScale", "albedo", "bones[0]", "fold" ]);
 }
 
@@ -3865,7 +3872,9 @@ const skyFS = `precision ${precision} float;varying vec2 uv;uniform vec3 fwd;uni
 ${atmosphereGLSL}
 float starHash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
 float stars(vec3 ray){vec3 q=normalize(starWorld*ray);vec2 uvS=vec2(atan(q.z,q.x)/6.2831853+.5,asin(clamp(q.y,-1.,1.))/3.14159265+.5)*vec2(720.,360.);vec2 id=floor(uvS),f=fract(uvS);float seed=starHash(id);vec2 point=.22+.56*vec2(starHash(id+17.),starHash(id+43.));vec2 delta=f-point;delta.x*=max(.12,sqrt(max(0.,1.-q.y*q.y)));float r=clamp(starPixel*114.6,.025,.16);float glow=1.-smoothstep(r*.35,r*1.2,length(delta));return step(.982,seed)*glow*(.28+.72*starHash(id+91.));}
-void main(){vec3 ray=normalize(fwd+right*uv.x*scale.x+up*uv.y*scale.y);vec3 sun=normalize(vec3(-.65,.78,-.4));float col=atmosphereColumn(ray,1.e12);vec3 c=scatterDepth(col,ray,sun);float brightness=max(max(c.r,c.g),c.b);float sunDot=dot(ray,sun);float starVisibility=(1.-smoothstep(.001,.035,brightness))*(1.-smoothstep(.94,.997,sunDot));c+=vec3(.85,.91,1.)*stars(ray)*starVisibility*starsOn;float disc=smoothstep(.999983,.999991,sunDot);c+=vec3(1.,.96,.86)*disc;gl_FragColor=vec4(clamp(c,0.,1.),1.);}`;
+void main(){vec3 ray=normalize(fwd+right*uv.x*scale.x+up*uv.y*scale.y);vec3 sun=vec3(0.,1.,0.);float col=atmosphereColumn(ray,1.e12);vec3 c=scatterDepth(col,ray,sun);float brightness=max(max(c.r,c.g),c.b);float sunDot=dot(ray,sun);float starVisibility=(1.-smoothstep(.035,.65,brightness))*(1.-smoothstep(.94,.997,sunDot));c+=vec3(.85,.91,1.)*stars(ray)*starVisibility*starsOn;
+if(sunDot>0.){float theta=length(cross(ray,sun));float aa=clamp(starPixel*.55,.00003,.004);float disc=1.-smoothstep(max(0.,.004625-aa),.004625+aa,theta);float haze=clamp(col*.20,0.,1.);float halo=.42*exp(-theta/mix(.009,.022,haze))+.13*haze*exp(-theta/.085);c+=mix(vec3(1.,.97,.92),vec3(1.,.87,.66),haze*.45)*(disc*1.35+halo);}
+gl_FragColor=vec4(clamp(c,0.,1.),1.);}`;
 
 const skyProg = gl.createProgram();
 
@@ -3946,7 +3955,7 @@ void main(){
  end=min(end,min(start+180.*cloudScale,850.));
  if(end<=start)discard;
  float dt=(end-start)/steps,trans=1.,first=-1.;vec3 sum=vec3(0.);
- vec3 direction=toWorld*ray,sun=normalize(vec3(-.65,.78,-.4)),sunWorld=toWorld*sun;
+ vec3 direction=toWorld*ray,sun=vec3(0.,1.,0.),sunWorld=toWorld*sun;
  float phaseLight=.65+.35*pow(max(0.,dot(ray,sun)),5.);
  for(int i=0;i<40;i++){
   if(float(i)>=steps||trans<.015)break;
@@ -4159,7 +4168,7 @@ function drawSky(eye, target, aspect, fov, up = [ 0, 1, 0 ], B, atmosphere) {
   gl.uniform2f(skyLoc.scale, t * aspect, t);
   bindAtmosphere(atmosphereSkyLoc, atmosphere);
   gl.uniformMatrix3fv(skyLoc.starWorld, false, [ ...B[0], ...B[1], ...B[2] ]);
-  gl.uniform1f(skyLoc.starsOn, cfg.spaceStars ? 1 : 0);
+  gl.uniform1f(skyLoc.starsOn, cfg.spaceStars ? smooth((atmosphere.altitude * atmosphere.H - 8e3) / 22e3) : 0);
   gl.uniform1f(skyLoc.starPixel, 2 * t / Math.max(1, canvas.height));
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   gl.disableVertexAttribArray(skyLoc.a);
@@ -4342,7 +4351,7 @@ function finishGroundDepth(w, h) {
 
 const groundDepthGLSL = groundDepthSupported ? "uniform sampler2D groundSceneDepth;uniform float groundDepthEnabled;uniform float groundLogFar;bool groundSample(vec4 v,vec2 offset,float depth){vec4 q=proj*(v+vec4(offset,0.,0.));vec2 uv=q.xy/q.w*.5+.5;if(q.w<=0.||uv.x<0.||uv.x>1.||uv.y<0.||uv.y>1.)return false;return texture2D(groundSceneDepth,uv).r>=depth;}bool groundVisible(vec4 v,float actualSize,float halfWidth){float bias=clamp(-v.z*.00015,.15,3.);float depth=log2(max(1.,1.-v.z-bias))/groundLogFar;float x=halfWidth*actualSize*.85;float y=actualSize;return groundSample(v,vec2(0.),depth)||groundSample(v,vec2(0.,.32*y),depth)||groundSample(v,vec2(0.,.99*y),depth)||groundSample(v,vec2(-x,.99*y),depth)||groundSample(v,vec2(x,.99*y),depth)||groundSample(v,vec2(-x,.32*y),depth)||groundSample(v,vec2(x,.32*y),depth);}" : "";
 
-const labelVS = "precision " + precision + " float;attribute vec3 center;attribute vec4 bounds;attribute vec2 uvRange;attribute float secondary;attribute vec2 corner;attribute float owners;uniform float tierOpacity[8];uniform float tierRange[8];uniform mat4 rot;uniform mat4 proj;uniform vec3 playerRel;uniform vec3 tileRel;uniform float size;uniform float pixelScale;uniform float maxPixels;uniform float fadeRange;uniform float groundPass;varying vec2 texUV;varying float dist;varying float readable;varying float shade;" + groundDepthGLSL + "void main(){float isGround=step(1.5,mod(secondary,4.));shade=mod(secondary,2.)>.5?.72:1.;vec3 p=center+tileRel;vec4 v=rot*vec4(p,1.);dist=length(p-playerRel);readable=smoothstep(4.,9.,size*pixelScale/max(.16,-v.z));float y=(corner.y+1.)*.5;texUV=vec2(mix(uvRange.x,uvRange.y,corner.x),1.-y);float coverage=0.;if(owners>.5){for(int j=0;j<8;j++){float bit=mod(floor(owners/exp2(float(j))),2.);if(bit>.5){float fade=1.-smoothstep(.35,1.,dist/max(.001,tierRange[j]));coverage=max(coverage,smoothstep(.003,.04,tierOpacity[j]*fade));}}}readable*=1.-coverage;if(abs(isGround-groundPass)>.5||dist>=fadeRange||v.z>-.12||readable<=0.){gl_Position=vec4(2.,2.,2.,1.);return;}float actualSize=min(size,maxPixels*max(.12,-v.z)/pixelScale);" + (groundDepthSupported ? "if(isGround>.5&&groundDepthEnabled>.5&&!groundVisible(v,actualSize,floor(secondary/4.)/16.)){gl_Position=vec4(2.,2.,2.,1.);return;}" : "") + "v.xy+=vec2(mix(bounds.x,bounds.y,corner.x),mix(bounds.z,bounds.w,y))*actualSize;gl_Position=proj*v;}";
+const labelVS = "precision " + precision + " float;attribute vec3 center;attribute vec4 bounds;attribute vec2 uvRange;attribute float secondary;attribute vec2 corner;attribute float owners;attribute vec3 tangent;uniform float tierOpacity[8];uniform float tierRange[8];uniform mat4 rot;uniform mat4 proj;uniform vec3 playerRel;uniform vec3 tileRel;uniform float size;uniform float pixelScale;uniform float maxPixels;uniform float fadeRange;uniform float groundPass;varying vec2 texUV;varying float dist;varying float readable;varying float shade;" + groundDepthGLSL + "void main(){float isGround=step(1.5,mod(secondary,4.));shade=mod(secondary,2.)>.5?.72:1.;vec3 p=center+tileRel;vec4 v=rot*vec4(p,1.);dist=length(p-playerRel);readable=smoothstep(4.,9.,size*pixelScale/max(.16,-v.z));float y=(corner.y+1.)*.5;texUV=vec2(mix(uvRange.x,uvRange.y,corner.x),1.-y);float coverage=0.;if(owners>.5){for(int j=0;j<8;j++){float bit=mod(floor(owners/exp2(float(j))),2.);if(bit>.5){float fade=1.-smoothstep(.35,1.,dist/max(.001,tierRange[j]));coverage=max(coverage,smoothstep(.003,.04,tierOpacity[j]*fade));}}}readable*=1.-coverage;if(abs(isGround-groundPass)>.5||dist>=fadeRange||v.z>-.12||readable<=0.){gl_Position=vec4(2.,2.,2.,1.);return;}float actualSize=min(size,maxPixels*max(.12,-v.z)/pixelScale);" + (groundDepthSupported ? "if(isGround>.5&&groundDepthEnabled>.5&&!groundVisible(v,actualSize,floor(secondary/4.)/16.)){gl_Position=vec4(2.,2.,2.,1.);return;}" : "") + "vec2 along=vec2(1.,0.);if(dot(tangent,tangent)>.5){vec3 d=(rot*vec4(tangent,0.)).xyz;vec2 projected=d.xy-v.xy*d.z/min(-.12,v.z);float len=length(projected);if(len<.025){gl_Position=vec4(2.,2.,2.,1.);return;}along=projected/len;if(along.x<0.)along=-along;}vec2 above=vec2(-along.y,along.x);v.xy+=(along*mix(bounds.x,bounds.y,corner.x)+above*mix(bounds.z,bounds.w,y))*actualSize;gl_Position=proj*v;}";
 
 const labelFS = "precision " + precision + " float;uniform sampler2D atlas;uniform vec3 color;uniform float fadeRange;uniform float nearRange;uniform float opacity;varying vec2 texUV;varying float dist;varying float readable;varying float shade;void main(){vec4 tex=texture2D(atlas,texUV);float a=tex.a*opacity*readable*(1.-smoothstep(0.,1.,clamp((dist-nearRange)/max(.001,fadeRange-nearRange),0.,1.)));if(a<.003)discard;gl_FragColor=vec4(color*tex.r*shade,a);}";
 
@@ -4361,7 +4370,7 @@ function locations(pr, attributes, uniforms) {
 
 const gp = locations(makeProgram(gridVS, gridFS), [ "a", "b", "corner", "priority" ], [ "rot", "proj", "viewport", "thickness", "minPixel", "maxPixel", "fadeRange", "nearRange", "opacity", "playerRel", "tileRel", "higher", "higherExtra", "color" ]);
 
-const lp = locations(makeProgram(labelVS, labelFS), [ "center", "bounds", "uvRange", "secondary", "corner", "owners" ], [ "tierOpacity[0]", "tierRange[0]", "rot", "proj", "playerRel", "tileRel", "size", "pixelScale", "maxPixels", "fadeRange", "nearRange", "opacity", "atlas", "color", "groundPass", "groundSceneDepth", "groundDepthEnabled", "groundLogFar" ]);
+const lp = locations(makeProgram(labelVS, labelFS), [ "center", "bounds", "uvRange", "secondary", "corner", "owners", "tangent" ], [ "tierOpacity[0]", "tierRange[0]", "rot", "proj", "playerRel", "tileRel", "size", "pixelScale", "maxPixels", "fadeRange", "nearRange", "opacity", "atlas", "color", "groundPass", "groundSceneDepth", "groundDepthEnabled", "groundLogFar" ]);
 
 const glyphs = "0123456789, m-k.+()";
 
@@ -4509,9 +4518,37 @@ function gridAltitudeText(alt, ground = false) {
   };
 }
 
+// Query the exact radial intersection with the currently rendered ground triangle.
+function gridSurfaceMesh(dir, fallbackSpacing=0){
+  const q=cubeUV(dir),R=radius();
+  let n=roots[q.face];
+  if(!n)return {height:terrainDir(dir,fallbackSpacing),spacing:Math.max(1,fallbackSpacing)};
+  while(splitKeys.has(n.key)){
+    const cs=children(n);
+    if(!cs.every(c=>chunks.has(c.key)))break;
+    const child=cs.find(c=>containsUV(c,q));if(!child)break;n=child;
+  }
+  const mesh=chunks.get(n.key),positions=mesh?.gridGroundPositions;
+  if(!positions)return {height:terrainDir(dir,fallbackSpacing),spacing:Math.max(1,fallbackSpacing)};
+  const steps=mesh.steps,w=steps+1,fx=clamp((q.u-n.u)/n.span*steps,0,steps-1e-8),fy=clamp((q.v-n.v)/n.span*steps,0,steps-1e-8),i=Math.floor(fx),j=Math.floor(fy),k=j*w+i;
+  const ids=fx-i+fy-j<=1?[k,k+1,k+w]:[k+w+1,k+w,k+1];
+  const get=id=>[positions[id*3],positions[id*3+1],positions[id*3+2]];
+  const a=get(ids[0]),b=get(ids[1]),c=get(ids[2]),normal=cross(sub(b,a),sub(c,a)),den=dot(normal,dir);
+  const height=Math.abs(den)>1e-15?dot(normal,add(a,mesh.origin))/den-R:terrainDir(dir,fallbackSpacing);
+  return {height:Number.isFinite(height)?height:terrainDir(dir,fallbackSpacing),spacing:Math.max(.05,R*n.span/steps)};
+}
+function gridArcLength(x,z,xx,zz,h,R){
+  return (R+h)*(x===xx?Math.abs(zz-z)/R:Math.abs(xx-x)/R*Math.abs(Math.cos(z/R)));
+}
+function gridLengthText(length){
+  const metres=Math.max(0,Math.round(length));
+  return metres<1000?metres+" m":(metres/1000).toFixed(3)+" km";
+}
 function buildGrid(i, p, g = gridBuffers[i], groundOnly = false, requested = gridRange(i, p.speed || 0), remote = false) {
   let step = gridSizes[i], range = gridGeometryRange(i, p.speed || 0, g, requested), R = radius(), angular = step / R, stride = gridStride(range), anchor = Math.max(range <= 4 ? 2 : 4, stride), ix = angular >= .1 ? 0 : Math.round(p.x / step / anchor) * anchor, iy = groundOnly ? 0 : Math.round(p.y / step / anchor) * anchor, iz = angular >= .1 ? 0 : Math.round(p.z / step / anchor) * anchor, key = [ R, ix, iy, iz, range, groundOnly, remote, gridLabelsVisible(i), cfg.gridRelativeLabels, cfg.gridGroundLabels, cfg.gridGroundLabelEnabled[i], cfg.gridSurfaceLines, spawnOrigin.y, updateWorldKey() ].join(",");
-  if (g.key === key) return g;
+  const refreshSurface=groundOnly && g.surfaceRevision!==terrainGridRevision && performance.now()-(g.surfaceUpdated||0)>500;
+  if (g.key === key && !refreshSurface) return g;
+  if(groundOnly){g.surfaceRevision=terrainGridRevision;g.surfaceUpdated=performance.now();}
   g.key = key;
   g.geometryRange = range;
   g.anchor = [ ix, iy, iz ];
@@ -4603,7 +4640,7 @@ function buildGrid(i, p, g = gridBuffers[i], groundOnly = false, requested = gri
         let up = radial(x * step, z * step);
         s = {
           up: up,
-          height: terrainDir(up, Math.max(0, step / 16))
+          ...gridSurfaceMesh(up, Math.max(0, step / 16))
         };
         samples.set(key, s);
       }
@@ -4616,20 +4653,24 @@ function buildGrid(i, p, g = gridBuffers[i], groundOnly = false, requested = gri
       let minAlt = (iy + yl) * step, maxAlt = (iy + yh) * step, length = Math.hypot(xx - x, zz - z) * step;
       // No possible intersection when the whole layer is above the terrain.
       // Ground projection does not use the airborne altitude window.
-      let pieces = Math.min(24, Math.max(1, Math.ceil(length / Math.max(.5, Math.min(160, step / 4))), Math.ceil(length / R / .018))), pr = x === xx ? priority(ix + x, 0) : priority(iz + z, 0), last = null;
-      // A small chord-error allowance keeps coarse segments above spherical water.
-      let chordLift = R * (1 - Math.cos(length / R / pieces * .5)), offset = Math.max(.06, Math.min(3, step * .001), chordLift * 1.02);
-      for (let n = 0; n <= pieces; n++) {
-        let t = n / pieces, q = surfaceSample(ix + mix(x, xx, t), iz + mix(z, zz, t)), h = q.height, pos = sub(mul(q.up, R + h + offset), g.origin), visible = true;
-        if (last && visible && last.visible) {
-          emit(last.pos, pos, pr);
-          g.surfaceSegments++;
-        }
-        last = {
-          pos: pos,
-          visible: visible
-        };
+      const pr=x===xx?priority(ix+x,0):priority(iz+z,0);
+      const sample=t=>{
+        const q=surfaceSample(ix+mix(x,xx,t),iz+mix(z,zz,t));
+        const lift=Math.max(.08,Math.min(2,q.spacing*.001));
+        return {pos:sub(mul(q.up,R+q.height+lift),g.origin),spacing:q.spacing};
+      };
+      const budget=mobile?9000:22000;
+      function refine(a,A,b,B,depth){
+        const mid=(a+b)*.5,M=sample(mid),span=Math.hypot(...sub(B.pos,A.pos));
+        const error=Math.hypot(...sub(M.pos,mul(add(A.pos,B.pos),.5)));
+        const spacing=Math.min(A.spacing,B.spacing,M.spacing);
+        if(depth<8 && g.surfaceSegments<budget && (span>Math.max(.3,spacing*.65) || error>Math.max(.045,spacing*.002))){
+          refine(a,A,mid,M,depth+1);refine(mid,M,b,B,depth+1);
+        }else{emit(A.pos,M.pos,pr);emit(M.pos,B.pos,pr);g.surfaceSegments+=2;}
       }
+      const pieces=Math.max(1,Math.min(32,Math.ceil(length/R/.018)));
+      let A=sample(0);
+      for(let j=0;j<pieces;j++){const B=sample((j+1)/pieces);refine(j/pieces,A,(j+1)/pieces,B,0);A=B;}
     }
     for (let {
       sp,
@@ -4672,7 +4713,7 @@ function buildGrid(i, p, g = gridBuffers[i], groundOnly = false, requested = gri
           xx: xx,
           zz: zz,
           B: B,
-          surface: terrainDir(B[1]),
+          surface: groundOnly ? gridSurfaceMesh(B[1],step/16).height : terrainDir(B[1]),
           levels: new Set(),
           ground: false
         };
@@ -4696,15 +4737,15 @@ function buildGrid(i, p, g = gridBuffers[i], groundOnly = false, requested = gri
     }
     // One camera-facing pair per vertex. Instancing stores a single record
     // per glyph, with the six quad vertices supplied by the shared corner buffer.
-    const labelFloats = gridInstancing ? 10 : 12;
-    function emitLabel(c, str, scale, baseline, secondary, ground = false, halfWidth = 0) {
+    const labelFloats = gridInstancing ? 13 : 15;
+    function emitLabel(c, str, scale, baseline, secondary, ground = false, halfWidth = 0, tangent = [0,0,0]) {
       for (let {
         left,
         right,
         uv0,
         uv1
       } of textLayout(str)) {
-        let record = [ ...c, left * scale, right * scale, baseline - .5 * scale, baseline + .5 * scale, uv0, uv1, secondary + (ground ? 2 + 4 * Math.ceil(halfWidth * 16) : 0) ];
+        let record = [ ...c, left * scale, right * scale, baseline - .5 * scale, baseline + .5 * scale, uv0, uv1, secondary + (ground ? 2 + 4 * Math.ceil(halfWidth * 16) : 0), ...tangent ];
         if (gridInstancing) labels.push(...record); else for (let q of corners) labels.push(...record, ...q);
       }
     }
@@ -4746,13 +4787,45 @@ function buildGrid(i, p, g = gridBuffers[i], groundOnly = false, requested = gri
         labelAt(col, alt, alt);
       }
     }
+    // Midpoint distance labels use the chart edge actually drawn: small-circle
+    // east/west arcs and meridian north/south arcs, on the same altitude shell.
+    // Terrain labels measure its projection onto sea level, not the hiking path.
+    const edgeKeys=new Set();
+    function edgeLabel(a,b,alt,ground){
+      const x=a.xx,z=a.zz,xx=b.xx,zz=b.zz,midX=(x+xx)/2,midZ=(z+zz)/2;
+      const key="edge:"+[x,z,xx,zz,ground?"ground":alt].join(",");
+      if(edgeKeys.has(key))return;edgeKeys.add(key);
+      const B=basis(midX,midZ),axis=x===xx?2:0;
+      const length=gridArcLength(x,z,xx,zz,ground?0:alt,R);
+      if(length<.5)return;
+      const surface=ground?gridSurfaceMesh(B[1],step/16).height:terrainDir(B[1],step/16);
+      if(!ground && alt<surface)return;
+      const h=ground?surface+Math.max(.12,Math.min(2,step*.0001)):alt;
+      const c=sub(mul(B[1],R+h),g.origin);
+      const str=gridLengthText(length),start=labels.length/labelFloats;
+      const tangent=B[axis];
+      emitLabel(c,str,.70,.67,0,ground,ctx.measureText(str).width*.70/128,tangent);
+      if(labels.length/labelFloats>start){
+        g.labelKeys.add(key);g.labelGroups.push({key,start,end:labels.length/labelFloats,ground,alt,xx:midX,zz:midZ});
+      }
+    }
+    for(const {sp,xs,zs,inner} of layers){
+      function pair(x,z,xx,zz){
+        const a=columns.get(x+","+z),b=columns.get(xx+","+zz);if(!a||!b)return;
+        if(inner && Math.abs(x)<=inner && Math.abs(z)<=inner && Math.abs(xx)<=inner && Math.abs(zz)<=inner)return;
+        if(groundOnly){if(cfg.gridSurfaceLines&&a.ground&&b.ground)edgeLabel(a,b,0,true);}
+        else for(const alt of a.levels)if(b.levels.has(alt))edgeLabel(a,b,alt,false);
+      }
+      for(const x of xs)for(let j=1;j<zs.length;j++)pair(x,zs[j-1],x,zs[j]);
+      for(const z of zs)for(let j=1;j<xs.length;j++)pair(xs[j-1],z,xs[j],z);
+    }
   }
   gl.bindBuffer(gl.ARRAY_BUFFER, g.line);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.DYNAMIC_DRAW);
   g.count = gridInstancing ? v.length / 7 * 6 : v.length / 9;
   gl.bindBuffer(gl.ARRAY_BUFFER, g.label);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(labels), gl.DYNAMIC_DRAW);
-  g.labelCount = labels.length / (gridInstancing ? 10 : 12);
+  g.labelCount = labels.length / (gridInstancing ? 13 : 15);
   g.stride = stride;
   return g;
 }
@@ -4850,7 +4923,7 @@ function drawGrid(p, eye, rot, proj, w, h, zoom = 1) {
     let rebuild = true;
     if (remote || ground) {
       const a = g.anchor, range = gridGeometryRange(i, p.speed, g, requested), stride = gridStride(range), anchor = Math.max(range <= 4 ? 2 : 4, stride), ix = step / radius() >= .1 ? 0 : Math.round(q.x / step / anchor) * anchor, iy = ground ? 0 : Math.round(q.y / step / anchor) * anchor, iz = step / radius() >= .1 ? 0 : Math.round(q.z / step / anchor) * anchor;
-      if (!a || a[0] !== ix || a[1] !== iy || a[2] !== iz || g.geometryRange !== range || !g.key || !g.key.endsWith(worldKey)) {
+      if (!a || a[0] !== ix || a[1] !== iy || a[2] !== iz || g.geometryRange !== range || !g.key || !g.key.endsWith(worldKey) || (ground && g.surfaceRevision!==terrainGridRevision && performance.now()-(g.surfaceUpdated||0)>500)) {
         if (remote) {
           if (remoteBuilds >= 2) rebuild = false;
           else remoteBuilds++;
@@ -5002,9 +5075,9 @@ function drawGrid(p, eye, rot, proj, w, h, zoom = 1) {
         gl.uniform1f(lp.u.opacity, opacity);
         gl.uniform3fv(lp.u.color, gridColor(i));
         gl.bindBuffer(gl.ARRAY_BUFFER, g.label);
-        let attrs = [ [ "center", 3, 0 ], [ "bounds", 4, 12 ], [ "uvRange", 2, 28 ], [ "secondary", 1, 36 ] ];
+        let attrs = [ [ "center", 3, 0 ], [ "bounds", 4, 12 ], [ "uvRange", 2, 28 ], [ "secondary", 1, 36 ], [ "tangent", 3, 40 ] ];
         if (gridInstancing) {
-          bindAttrs(lp, attrs, 40);
+          bindAttrs(lp, attrs, 52);
           for (let [ name ] of attrs) gridInstancing.vertexAttribDivisorANGLE(lp.a[name], 1);
           gl.bindBuffer(gl.ARRAY_BUFFER, g.ownerBuffer);
           bindAttrs(lp, [ [ "owners", 1, 0 ] ], 4);
@@ -5015,7 +5088,7 @@ function drawGrid(p, eye, rot, proj, w, h, zoom = 1) {
           for (let [ name ] of attrs) gridInstancing.vertexAttribDivisorANGLE(lp.a[name], 0);
           gridInstancing.vertexAttribDivisorANGLE(lp.a.owners, 0);
         } else {
-          bindAttrs(lp, [ ...attrs, [ "corner", 2, 40 ] ], 48);
+          bindAttrs(lp, [ ...attrs, [ "corner", 2, 52 ] ], 60);
           gl.bindBuffer(gl.ARRAY_BUFFER, g.ownerBuffer);
           bindAttrs(lp, [ [ "owners", 1, 0 ] ], 4);
           gl.drawArrays(gl.TRIANGLES, 0, g.labelCount);
