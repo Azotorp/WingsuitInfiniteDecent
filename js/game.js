@@ -42,7 +42,7 @@ const $ = id => document.getElementById(id);
 
 const copyDefaults = () => JSON.parse(JSON.stringify(defaults));
 
-const settingsSchema = 3, settingsFormat = "Infinite Descent settings", settingsVersion = "0.16.3";
+const settingsSchema = 3, settingsFormat = "Infinite Descent settings", settingsVersion = "0.16.4";
 
 const MAX_CONFIG_SPEED = 29979245800, MAX_CONFIG_KMH = MAX_CONFIG_SPEED * 3.6;
 
@@ -4194,9 +4194,9 @@ function gridSpeedOpacity(i, speed, mode = cfg.gridMode) {
   const a = cfg.gridOpacityMin[i], b = cfg.gridOpacityMax[i], t = gridCrossingTime(i, speed), f = cfg.gridTimeFast[i], ff = cfg.gridTimeFullFast[i], ss = cfg.gridTimeFullSlow[i], sl = cfg.gridTimeSlow[i];
   if (mode === "manual") return Math.max(a, b);
   if (t < f) return cfg.gridOpacityAbove[i];
-  if (t < ff) return mix(cfg.gridOpacityAbove[i], b, gridLogFraction(t, f, ff));
-  if (t <= ss) return mix(b, a, gridLogFraction(t, ff, ss));
-  if (t < sl) return mix(a, cfg.gridOpacityBelow[i], gridLogFraction(t, ss, sl));
+  if (t < ff) return mix(cfg.gridOpacityAbove[i], b, smooth(gridLogFraction(t, f, ff)));
+  if (t <= ss) return mix(b, a, smooth(gridLogFraction(t, ff, ss)));
+  if (t < sl) return mix(a, cfg.gridOpacityBelow[i], smooth(gridLogFraction(t, ss, sl)));
   return cfg.gridOpacityBelow[i];
 }
 
@@ -4256,7 +4256,7 @@ function makeProgram(v, f) {
 
 const gridVS = "precision " + precision + " float;attribute vec3 a;attribute vec3 b;attribute vec2 corner;attribute float priority;uniform mat4 rot;uniform mat4 proj;uniform vec2 viewport;uniform float thickness;uniform float minPixel;uniform float maxPixel;uniform float opacity;uniform float fadeRange;uniform vec3 playerRel;uniform vec3 tileRel;uniform vec4 higher;uniform vec4 higherExtra;varying vec3 rel;varying float alpha;void main(){vec3 A=a+tileRel,B=b+tileRel;vec4 va=rot*vec4(A,1.),vb=rot*vec4(B,1.);float nearZ=-.16;alpha=opacity*(1.-(priority>6.5?higherExtra.w:priority>5.5?higherExtra.z:priority>4.5?higherExtra.y:priority>3.5?higherExtra.x:priority>2.5?higher.w:priority>1.5?higher.z:priority>.5?higher.y:0.));vec3 ar=A-playerRel,br=B-A;float tNear=clamp(-dot(ar,br)/max(dot(br,br),.0000001),0.,1.);if(alpha<.002||length(ar+br*tNear)>=fadeRange||(va.z>nearZ&&vb.z>nearZ)){gl_Position=vec4(2.,2.,2.,1.);alpha=0.;rel=vec3(0.);return;}if(va.z>nearZ){float t=(nearZ-va.z)/(vb.z-va.z);va=mix(va,vb,t);A=mix(A,B,t);}if(vb.z>nearZ){float t=(nearZ-vb.z)/(va.z-vb.z);vb=mix(vb,va,t);B=mix(B,A,t);}vec4 ca=proj*va,cb=proj*vb;vec2 delta=(cb.xy/cb.w-ca.xy/ca.w)*viewport;float len=length(delta);vec2 n=len>.0001?vec2(-delta.y,delta.x)/len:vec2(0.,1.);vec4 c=mix(ca,cb,corner.x);float px=max(minPixel,thickness*proj[1][1]*viewport.y/(2.*c.w));if(maxPixel>0.)px=min(px,maxPixel);c.xy+=n*corner.y*px/viewport*c.w;gl_Position=c;rel=mix(A,B,corner.x)-playerRel;}";
 
-const gridFS = "precision " + precision + " float;uniform vec3 color;uniform float fadeRange;uniform float nearRange;varying vec3 rel;varying float alpha;void main(){float a=alpha*(1.-clamp((length(rel)-nearRange)/max(.001,fadeRange-nearRange),0.,1.));if(a<.002)discard;gl_FragColor=vec4(color,a);}";
+const gridFS = "precision " + precision + " float;uniform vec3 color;uniform float fadeRange;uniform float nearRange;varying vec3 rel;varying float alpha;void main(){float a=alpha*(1.-smoothstep(0.,1.,clamp((length(rel)-nearRange)/max(.001,fadeRange-nearRange),0.,1.)));if(a<.002)discard;gl_FragColor=vec4(color,a);}";
 // Reuse the existing scene depth, not CPU terrain rays or a second terrain draw.
 
 const groundDepthSupported = logDepth && precision === "highp" && !!gl.getExtension("WEBGL_depth_texture") && gl.getParameter(gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS) > 0;
@@ -4344,7 +4344,7 @@ const groundDepthGLSL = groundDepthSupported ? "uniform sampler2D groundSceneDep
 
 const labelVS = "precision " + precision + " float;attribute vec3 center;attribute vec4 bounds;attribute vec2 uvRange;attribute float secondary;attribute vec2 corner;attribute float owners;uniform float tierOpacity[8];uniform float tierRange[8];uniform mat4 rot;uniform mat4 proj;uniform vec3 playerRel;uniform vec3 tileRel;uniform float size;uniform float pixelScale;uniform float maxPixels;uniform float fadeRange;uniform float groundPass;varying vec2 texUV;varying float dist;varying float readable;varying float shade;" + groundDepthGLSL + "void main(){float isGround=step(1.5,mod(secondary,4.));shade=mod(secondary,2.)>.5?.72:1.;vec3 p=center+tileRel;vec4 v=rot*vec4(p,1.);dist=length(p-playerRel);readable=smoothstep(4.,9.,size*pixelScale/max(.16,-v.z));float y=(corner.y+1.)*.5;texUV=vec2(mix(uvRange.x,uvRange.y,corner.x),1.-y);bool covered=false;if(owners>.5){for(int j=0;j<8;j++){float bit=mod(floor(owners/exp2(float(j))),2.);if(bit>.5&&tierOpacity[j]*max(0.,1.-dist/max(1.,tierRange[j]))>.003)covered=true;}}if(abs(isGround-groundPass)>.5||covered||dist>=fadeRange||v.z>-.12||readable<=0.){gl_Position=vec4(2.,2.,2.,1.);return;}float actualSize=min(size,maxPixels*max(.12,-v.z)/pixelScale);" + (groundDepthSupported ? "if(isGround>.5&&groundDepthEnabled>.5&&!groundVisible(v,actualSize,floor(secondary/4.)/16.)){gl_Position=vec4(2.,2.,2.,1.);return;}" : "") + "v.xy+=vec2(mix(bounds.x,bounds.y,corner.x),mix(bounds.z,bounds.w,y))*actualSize;gl_Position=proj*v;}";
 
-const labelFS = "precision " + precision + " float;uniform sampler2D atlas;uniform vec3 color;uniform float fadeRange;uniform float nearRange;uniform float opacity;varying vec2 texUV;varying float dist;varying float readable;varying float shade;void main(){vec4 tex=texture2D(atlas,texUV);float a=tex.a*opacity*readable*(1.-clamp((dist-nearRange)/max(.001,fadeRange-nearRange),0.,1.));if(a<.003)discard;gl_FragColor=vec4(color*tex.r*shade,a);}";
+const labelFS = "precision " + precision + " float;uniform sampler2D atlas;uniform vec3 color;uniform float fadeRange;uniform float nearRange;uniform float opacity;varying vec2 texUV;varying float dist;varying float readable;varying float shade;void main(){vec4 tex=texture2D(atlas,texUV);float a=tex.a*opacity*readable*(1.-smoothstep(0.,1.,clamp((dist-nearRange)/max(.001,fadeRange-nearRange),0.,1.)));if(a<.003)discard;gl_FragColor=vec4(color*tex.r*shade,a);}";
 
 function locations(pr, attributes, uniforms) {
   let a = {}, u = {
@@ -4449,7 +4449,7 @@ gl.bindBuffer(gl.ARRAY_BUFFER, gridCornerBuffer);
 gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(corners.flat()), gl.STATIC_DRAW);
 
 function gridStride(range) {
-  return range > 36 ? 10 : range > 16 ? 5 : range > 10 ? 2 : 1;
+  return range > 36 ? 10 : range > 24 ? 5 : range > 12 ? 2 : 1;
 }
 
 function gridLabelsVisible(i) {
@@ -4506,7 +4506,7 @@ function gridAltitudeText(alt, ground = false) {
 }
 
 function buildGrid(i, p, g = gridBuffers[i], groundOnly = false, requested = gridRange(i, p.speed || 0), remote = false) {
-  let step = gridSizes[i], range = gridGeometryRange(i, p.speed || 0, g, requested), R = radius(), angular = step / R, stride = gridStride(range), anchor = Math.max(range <= 4 ? 2 : 4, stride), ix = angular >= .1 ? 0 : Math.round(p.x / step / anchor) * anchor, iy = Math.round(p.y / step / anchor) * anchor, iz = angular >= .1 ? 0 : Math.round(p.z / step / anchor) * anchor, key = [ R, ix, iy, iz, range, groundOnly, remote, gridLabelsVisible(i), cfg.gridRelativeLabels, cfg.gridGroundLabels, cfg.gridGroundLabelEnabled[i], cfg.gridSurfaceLines, spawnOrigin.y, updateWorldKey() ].join(",");
+  let step = gridSizes[i], range = gridGeometryRange(i, p.speed || 0, g, requested), R = radius(), angular = step / R, stride = gridStride(range), anchor = Math.max(range <= 4 ? 2 : 4, stride), ix = angular >= .1 ? 0 : Math.round(p.x / step / anchor) * anchor, iy = groundOnly ? 0 : Math.round(p.y / step / anchor) * anchor, iz = angular >= .1 ? 0 : Math.round(p.z / step / anchor) * anchor, key = [ R, ix, iy, iz, range, groundOnly, remote, gridLabelsVisible(i), cfg.gridRelativeLabels, cfg.gridGroundLabels, cfg.gridGroundLabelEnabled[i], cfg.gridSurfaceLines, spawnOrigin.y, updateWorldKey() ].join(",");
   if (g.key === key) return g;
   g.key = key;
   g.geometryRange = range;
@@ -4635,7 +4635,7 @@ function buildGrid(i, p, g = gridBuffers[i], groundOnly = false, requested = gri
       yl,
       yh
     } of layers) {
-      let lx = xs.filter(x => Math.abs(x) <= Math.min(outer, 12 * sp)), lz = zs.filter(z => Math.abs(z) <= Math.min(outer, 12 * sp));
+      let lx = xs.filter(x => Math.abs(x) <= Math.min(outer, Math.max(12 * sp, Math.ceil((range + anchor + 1) / sp) * sp))), lz = zs.filter(z => Math.abs(z) <= Math.min(outer, Math.max(12 * sp, Math.ceil((range + anchor + 1) / sp) * sp)));
       for (let x of lx) for (let n = 1; n < lz.length; n++) {
         let z = lz[n - 1], zz = lz[n];
         if (inner && Math.abs(x) <= inner && Math.abs(z) < inner && Math.abs(zz) <= inner) continue;
@@ -4842,19 +4842,21 @@ function drawGrid(p, eye, rot, proj, w, h, zoom = 1) {
       z: center.z,
       speed: p.speed
     };
+    let rebuild = true;
     if (remote || ground) {
-      const a = g.anchor, range = gridGeometryRange(i, p.speed, g, requested), stride = gridStride(range), anchor = Math.max(range <= 4 ? 2 : 4, stride), ix = step / radius() >= .1 ? 0 : Math.round(q.x / step / anchor) * anchor, iy = Math.round(q.y / step / anchor) * anchor, iz = step / radius() >= .1 ? 0 : Math.round(q.z / step / anchor) * anchor;
+      const a = g.anchor, range = gridGeometryRange(i, p.speed, g, requested), stride = gridStride(range), anchor = Math.max(range <= 4 ? 2 : 4, stride), ix = step / radius() >= .1 ? 0 : Math.round(q.x / step / anchor) * anchor, iy = ground ? 0 : Math.round(q.y / step / anchor) * anchor, iz = step / radius() >= .1 ? 0 : Math.round(q.z / step / anchor) * anchor;
       if (!a || a[0] !== ix || a[1] !== iy || a[2] !== iz || g.geometryRange !== range || !g.key || !g.key.endsWith(worldKey)) {
         if (remote) {
-          if (remoteBuilds >= 2) return;
-          remoteBuilds++;
+          if (remoteBuilds >= 2) rebuild = false;
+          else remoteBuilds++;
         } else {
-          if (groundBuilds >= 1) return;
-          groundBuilds++;
+          if (groundBuilds >= 1) rebuild = false;
+          else groundBuilds++;
         }
       }
     }
-    buildGrid(i, q, g, ground, requested, remote);
+    if (rebuild) buildGrid(i, q, g, ground, requested, remote);
+    else if (!g.key || !g.key.endsWith(worldKey) || !g.anchor) return;
     entries.push({
       i: i,
       g: g,
