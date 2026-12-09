@@ -231,3 +231,8 @@ html.game-menu,body.game-menu{touch-action:pan-y}
  #touchActions #boost:not(.engaged):hover,#touchActions #mobileBrake:not([aria-pressed=true]):hover{background:#142c3c55}
  #mobileHudToggle{bottom:calc(max(5px,env(safe-area-inset-bottom)) + 39px)!important}
 }
+
+/* About and attribution: menu only. */
+#msg .creditCopy{font-size:12px;line-height:1.5;color:#c5d7e3}
+#msg .creditCopy p{font-size:inherit;text-align:left;margin:8px 0}
+#msg .creditCopy a{color:#a9d9ff;text-decoration:underline;overflow-wrap:anywhere;touch-action:manipulation}

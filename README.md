@@ -32,3 +32,7 @@ Edit the source under `js/`, `css/game.css` and `index.html`. Run `npm run build
 The minifier is pinned and configured to preserve identifiers and avoid compression rewrites because terrain and texture workers serialize named functions using Function.prototype.toString(). The build script deliberately supports these explicit named-export modules; when adding new modules, update its dependency order and import handling. The remaining main game file can be further split by subsystem in later refactors.
 
 The development and production pages share localStorage on the same origin. Test changes on localhost before publishing.
+
+## Credits
+
+See [asset credits](assets/WINGSUIT-CREDITS.md) for the original models, their licenses and modifications. An About & credits section is available in the game menu. The procedural terrain, textures and sky are generated in the game.
