@@ -1487,7 +1487,7 @@ function updateTouchInputs(dt) {
   $("throttleHud").style.opacity = String(cfg.touchOpacity);
 }
 
-function clearTouch() {
+function clearTouch(){rudderTouch=0;
   airAccumulator = 0;
   clearCameraPinch();
   for (let reset of stickResets) reset();
@@ -1526,7 +1526,7 @@ function clearChunks() {
   for (let g of allGridBuffers) g.key = "";
 }
 
-function reset(generateTerrain=true){terrainView=null;
+function reset(generateTerrain=true){clearOrbitModes();terrainView=null;
   lastTerrainView = null;
   lastTerrainViewAt = 0;
   airAccumulator = 0;
@@ -1973,6 +1973,99 @@ function orbitSpeed(alt) {
   return Math.sqrt(gravitationalParameter() / Math.max(1, radius() + alt));
 }
 
+// Orbit Cruise is an explicit arcade speed constraint, not a physical orbit while climbing.
+let orbitCruise=null,orbitAvoid=false,rudderTouch=0,orbitAvoidScan=null;
+function clearOrbitModes(){orbitCruise=null;orbitAvoidScan=null;rudderTouch=0;}
+function toggleOrbitAvoid(){
+  if(!active||!player||player.grounded)return;
+  orbitAvoid=!orbitAvoid;orbitAvoidScan=null;
+  orbitNotice="AUTO TERRAIN AVOIDANCE "+(orbitAvoid?"ON":"OFF");orbitNoticeUntil=performance.now()+2500;
+}
+function toggleOrbitCruise(){
+  if(!active||!launched||crashed||!player||player.grounded||settingsOpen)return;
+  const p=player;
+  if(orbitCruise){
+    clearOrbitModes();p.flightControl=null;pathStamp=-Infinity;
+    orbitNotice="ORBIT CRUISE RELEASED · momentum retained";orbitNoticeUntil=performance.now()+3500;return;
+  }
+  if(orbitLock)releaseOrbit();
+  clearTouch();boostLatched=false;spaceBoost=false;boostHeld=false;brakeHeld=false;
+  orbitCruise={pitch:0,bank:0};orbitAvoidScan=null;
+  p.pitch=0;p.bank=0;p.attitude=levelFrame(p.yaw);p.flightControl=null;p.aero=null;p.takeoff=false;p.jumping=false;p.stalled=false;
+  p.speed=orbitSpeed(p.y);p.vel=[Math.sin(p.yaw)*p.speed,0,Math.cos(p.yaw)*p.speed];p.gLoad=0;
+  pathStamp=-Infinity;updateTopSpeed(p);
+}
+// Sample along the great-circle direction. The near sweep uses much finer
+// samples than the longer look-ahead and is independent of visual mesh LOD.
+function orbitPathPoint(u,t,a){return add(mul(u,Math.cos(a)),mul(t,Math.sin(a)));}
+function orbitTerrainAt(u,t,a){const q=chart(mul(orbitPathPoint(u,t,a),radius()));return groundHeight(q[0],q[2]);}
+const ORBIT_CLEARANCE=8;
+function orbitAvoidTarget(p,u,t,speed,vertical=0){
+  if(!orbitAvoid||p.y>cfg.maxHeight+ORBIT_CLEARANCE+Math.max(0,-vertical)*6){orbitAvoidScan=null;return -Infinity;}
+  const now=performance.now(),R=radius()+p.y;
+  if(!orbitAvoidScan||now-orbitAvoidScan.time>220||dot(t,orbitAvoidScan.t)<.997||Math.abs(p.y-orbitAvoidScan.alt)>Math.max(50,speed*.2)){
+    const arc=Math.min(Math.PI*.35,Math.max(30,speed*5)/Math.max(1,R));
+    const count=Math.max(12,Math.min(160,Math.ceil(arc*radius()/Math.max(12,speed*.035))));
+    let highest=orbitTerrainAt(u,t,0);
+    for(let i=1;i<=count;i++)highest=Math.max(highest,orbitTerrainAt(u,t,arc*i/count));
+    orbitAvoidScan={time:now,t:t.slice(),alt:p.y,target:highest+ORBIT_CLEARANCE};
+  }
+  return orbitAvoidScan.target;
+}
+function orbitSweep(u,t,angle,startAlt,endAlt,avoid){
+  if(Math.min(startAlt,endAlt)>cfg.maxHeight+(avoid?ORBIT_CLEARANCE:1.1))return {floor:-Infinity,hit:null};
+  const length=Math.abs(angle)*(radius()+Math.max(startAlt,endAlt)),n=Math.max(1,Math.min(1024,Math.ceil(length/Math.max(.25,Math.min(3,radius()*.005)))));
+  let floor=-Infinity;
+  for(let i=0;i<=n;i++){
+    const f=i/n,a=angle*f,ground=orbitTerrainAt(u,t,a);
+    floor=Math.max(floor,ground+ORBIT_CLEARANCE);
+    if(!avoid&&mix(startAlt,endAlt,f)<=ground+1.1){
+      let lo=Math.max(0,(i-1)/n),hi=f;
+      for(let j=0;j<12;j++){const mid=(lo+hi)/2,h=orbitTerrainAt(u,t,angle*mid);if(mix(startAlt,endAlt,mid)>h+1.1)lo=mid;else hi=mid;}
+      const dir=orbitPathPoint(u,t,angle*hi),q=chart(mul(dir,radius())),h=groundHeight(q[0],q[2]);
+      return {floor,hit:{q:[q[0],h+1.1,q[2]],ground:h,fraction:hi}};
+    }
+  }
+  return {floor,hit:null};
+}
+function orbitCruiseStep(p,dt){
+  const o=orbitCruise,ctl=flightControls(),rudder=clamp((keys.e?1:0)-(keys.q?1:0)+rudderTouch,-1,1);
+  const speed=orbitSpeed(p.y),B=basis(p.x,p.z),u=B[1];
+  const pitchTarget=ctl.dive*(35*Math.PI/180),response=1-Math.exp(-dt*4);
+  o.pitch=mix(o.pitch,pitchTarget,response);o.bank=mix(o.bank,ctl.turn*(35*Math.PI/180),response);
+  // Q/E apply pure yaw. Normal bank steering remains available with A/D.
+  const yaw=p.yaw+(ctl.turn*.48+rudder*.65)*dt;
+  const t=norm(global([Math.sin(yaw),0,Math.cos(yaw)],B));
+  const climb=-Math.sin(o.pitch)*speed;
+  const wanted=orbitAvoidTarget(p,u,t,speed,climb);
+  let endAlt=p.y+climb*dt;
+  if(wanted>p.y)endAlt=Math.max(endAlt,p.y+Math.min(wanted-p.y,speed*.40*dt));
+  if(orbitAvoid&&wanted> endAlt&&climb<0)endAlt=Math.max(endAlt,Math.min(p.y,wanted));
+  const angle=speed*Math.cos(o.pitch)*dt/Math.max(1,radius()+(p.y+endAlt)*.5);
+  const sweep=orbitSweep(u,t,angle,p.y,endAlt,orbitAvoid);
+  if(sweep.hit){
+    [p.x,p.y,p.z]=sweep.hit.q;p.distance+=speed*dt*sweep.hit.fraction;
+    clearOrbitModes();recoverImpact(p,sweep.hit.ground,global(p.vel,B),"Orbit cruise terrain");return;
+  }
+  if(orbitAvoid)endAlt=Math.max(endAlt,sweep.floor);
+  const oldAlt=p.y,dir=orbitPathPoint(u,t,angle),q=chart(mul(dir,radius())),tNext=orbitPathPoint(t,mul(u,-1),angle);
+  p.x=q[0];p.z=q[2];p.y=Math.max(-radius()+1,endAlt);
+  const h=local(tNext,basis(p.x,p.z)),newSpeed=orbitSpeed(p.y);
+  p.yaw=Math.atan2(h[0],h[2]);
+  const vy=clamp((p.y-oldAlt)/Math.max(dt,1e-8),-newSpeed,newSpeed),hs=Math.sqrt(Math.max(0,newSpeed*newSpeed-vy*vy));
+  p.vel=[Math.sin(p.yaw)*hs,vy,Math.cos(p.yaw)*hs];p.speed=newSpeed;
+  p.pitch=-Math.atan2(vy,hs);p.bank=o.bank;p.attitude=levelFrame(p.yaw,p.pitch,p.bank);
+  p.gLoad=0;p.stalled=false;p.brakeAccel=0;p.aero=null;p.flightControl=null;p.takeoff=false;
+  p.distance+=newSpeed*dt;p.highest=Math.max(p.highest,p.y);updateTopSpeed(p);
+}
+function bindOrbitRudder(id,sign){
+  const b=$(id);let pointer=null;
+  const release=()=>{pointer=null;if(rudderTouch===sign)rudderTouch=0;b.setAttribute("aria-pressed","false");};
+  b.onpointerdown=e=>{if(!active||!orbitCruise)return;e.preventDefault();pointer=e.pointerId;b.setPointerCapture(pointer);rudderTouch=sign;b.setAttribute("aria-pressed","true");};
+  b.onpointerup=b.onpointercancel=b.onlostpointercapture=e=>{if(e.pointerId===pointer)release();};
+  stickResets.push(release);
+}
+
 function orbitState(o, angle) {
   let c = Math.cos(angle), s = Math.sin(angle);
   return {
@@ -1981,18 +2074,15 @@ function orbitState(o, angle) {
   };
 }
 
-function brakeOn() {
-  return !!(brakeHeld || keys.alt);
+function brakeOn(){if(orbitCruise)return false;return !!(brakeHeld || keys.alt);
 }
 
 let spaceDown = false, spaceBoost = false, touchJumpPointer = null;
 
-function boostOn() {
-  return !player.grounded && !brakeOn() && !!(boostHeld || spaceBoost || boostLatched);
+function boostOn(){if(orbitCruise)return false;return !player.grounded && !brakeOn() && !!(boostHeld || spaceBoost || boostLatched);
 }
 
-function pressJumpBoost() {
-  if (!active || crashed || settingsOpen) return;
+function pressJumpBoost(){if(orbitCruise||!active||crashed||settingsOpen)return;
   if (player.grounded) {
     jumpQueued = true;
     spaceBoost = false;
@@ -2034,7 +2124,7 @@ function syncBrake() {
   $("brakeValue").textContent = value + "%";
   let b = $("brakeButton");
   b.setAttribute("aria-pressed", String(active && brakeOn()));
-  b.disabled = !active || !launched || crashed || player.grounded;
+  b.disabled=!!orbitCruise||!active||!launched||crashed||player.grounded;
   $("brakeStatus").textContent = active && !player.grounded && brakeOn() ? (cfg.brakeMode === "air" ? "Air brake " : "Reverse ") + (player.brakeAccel ?? 0).toFixed(1) + " m/s²" : "Standby";
 }
 
@@ -2055,8 +2145,7 @@ function setThrottle(value, manual = true) {
   syncThrottle();
 }
 
-function toggleBoostLatch() {
-  if (settingsOpen || !active || !launched || crashed || player.grounded) return;
+function toggleBoostLatch(){if(orbitCruise||settingsOpen||!active||!launched||crashed||player.grounded)return;
   if (orbitLock) releaseOrbit();
   boostLatched = !boostLatched;
   pathStamp = -Infinity;
@@ -2071,8 +2160,8 @@ function syncThrottle() {
   b.textContent = mobile ? "AUTO" : boostLatched ? "ON" : "BOOST";
   b.title = mobile ? "Toggle continuous boost; use the round BOOST button for momentary thrust" : "Toggle continuous boost";
   b.setAttribute("aria-pressed", String(boostLatched));
-  b.disabled = !active || !launched || crashed || player.grounded;
-  $("thrustStatus").textContent = orbitLock ? "Orbit assist" : active && !player.grounded && boostOn() ? "Thrust " + formatBoostG(cfg.boost * cfg.throttle) : "Standby";
+  b.disabled=!!orbitCruise||!active||!launched||crashed||player.grounded;
+  $("thrustStatus").textContent=orbitCruise?"Orbit cruise":orbitLock? "Orbit assist" : active && !player.grounded && boostOn() ? "Thrust " + formatBoostG(cfg.boost * cfg.throttle) : "Standby";
 }
 
 function manualFlightInput() {
@@ -2107,8 +2196,7 @@ function releaseOrbit() {
   updateTopSpeed(p);
 }
 
-function toggleOrbit() {
-  if (settingsOpen) return;
+function toggleOrbit(){if(settingsOpen)return;if(orbitCruise)clearOrbitModes();orbitAvoidScan=null;
   if (orbitLock) {
     releaseOrbit();
     return;
@@ -2164,8 +2252,16 @@ function orbitCollision(o, start, delta) {
   return null;
 }
 
-function orbitStep(p, dt) {
-  let o = orbitLock, R = radius() + o.alt, speed = orbitSpeed(o.alt), delta = speed * dt / R, hit = orbitCollision(o, o.angle, delta);
+function orbitStep(p,dt){
+  const o=orbitLock;
+  if(orbitAvoid){
+    const state=orbitState(o,o.angle),v=orbitSpeed(o.alt),target=orbitAvoidTarget(p,state.u,state.t,v);
+    let next=o.alt+Math.min(Math.max(0,target-o.alt),v*.40*dt);
+    const angle=v*dt/Math.max(1,radius()+next),sweep=orbitSweep(state.u,state.t,angle,o.alt,next,true);
+    o.alt=Math.max(next,sweep.floor);
+  }
+  let R=radius()+o.alt,speed=orbitSpeed(o.alt),delta=speed*dt/R,hit=orbitCollision(o,o.angle,delta);
+
   if (hit) {
     p.distance += Math.abs(hit.angle - o.angle) * R;
     [ p.x, p.y, p.z ] = hit.q;
@@ -2646,7 +2742,7 @@ function groundStep(p, dt) {
   };
 }
 
-function recoverImpact(p, ground, velocity, kind = "Terrain") {
+function recoverImpact(p,ground,velocity,kind="Terrain"){clearOrbitModes();
   let impactSpeed = Math.hypot(...velocity), slope = terrainSlope(p.x, p.z, ground + 1);
   if (cfg.crashSlope < 90 && slope.angle >= cfg.crashSlope * Math.PI / 180) {
     summitCrash(p, slope.angle, impactSpeed);
@@ -2709,9 +2805,9 @@ let airAccumulator = 0;
 function step(dt) {
   if (dt <= 0) return;
   cameraStep(dt);
-  if (orbitLock || player.grounded) {
+  if(orbitCruise||orbitLock||player.grounded){
     airAccumulator = 0;
-    let n = orbitLock ? 1 : Math.max(1, Math.ceil(dt / .025));
+    let n=orbitLock&&!orbitAvoid?1:Math.max(1,Math.ceil(dt/.025));
     for (let i = 0; i < n && active; i++) physicsStep(dt / n);
   } else {
     airAccumulator = Math.min(.15, airAccumulator + dt);
@@ -2803,8 +2899,7 @@ function airMotion(p, dt, turn, dive, powered, braking, holdPosture = false) {
   };
 }
 
-function physicsStep(dt) {
-  let p = player;
+function physicsStep(dt){let p=player;if(orbitCruise){orbitCruiseStep(p,dt);return;}
   if (orbitLock) {
     if (manualFlightInput()) releaseOrbit(); else {
       orbitStep(p, dt);
@@ -3026,7 +3121,7 @@ function updatePilotPose(p, dt) {
   a.landing = Math.max(0, a.landing - dt * 3.3);
   let turn = clamp((keys.d || keys.arrowright ? 1 : 0) - (keys.a || keys.arrowleft ? 1 : 0) + steer[0] + yoke[0], -1, 1), dive = clamp((keys.w || keys.arrowup ? 1 : 0) - (keys.s || keys.arrowdown ? 1 : 0) - steer[1] - yoke[1], -1, 1);
   let air = enabled && !ground ? 1 : 0, response = 1 - Math.exp(-dt * 8);
-  a.airRoll = mix(a.airRoll, air * clamp(turn * .82 - Math.sin(p.bank || 0) * .3, -1, 1), response);
+  a.airRoll=mix(a.airRoll,air*clamp(turn*.82-Math.sin(p.bank||0)*.3,-1,1),response);
   a.airPitch = mix(a.airPitch, air * clamp((p.flightControl?.pitch ?? dive) * .86 + Math.sin(p.pitch || 0) * .23, -1, 1), response);
   a.airBrake = mix(a.airBrake, air && brakeOn() ? 1 : 0, response);
   a.airBoost = mix(a.airBoost, air && boostOn() ? 1 : 0, response);
@@ -5712,10 +5807,16 @@ function render(dt = 0) {
   hudStat("localGravity", g >= 1e4 || g > 0 && g < .01 ? g.toExponential(2) : g.toFixed(2));
   hudStat("record", formatHudDistance(p.highest));
   let status = $("orbitStatus"), button = $("orbitToggle");
-  status.hidden = !orbitLock && performance.now() >= orbitNoticeUntil;
-  status.textContent = orbitLock ? "ORBIT LOCKED · " + formatDistance(orbitLock.alt) + " · " + fmt(p.speed * 3.6) + " km/h" + (orbitLock.alt <= cfg.maxHeight + 1.1 ? " · TERRAIN POSSIBLE" : "") : orbitNotice;
+  status.hidden=!orbitCruise&&!orbitLock&&performance.now()>=orbitNoticeUntil;
+  $("orbitCruiseToggle").hidden=p.grounded;
+  $("orbitCruiseToggle").setAttribute("aria-pressed",String(!!orbitCruise));
+  $("orbitAvoidToggle").hidden=p.grounded;
+  $("orbitAvoidToggle").setAttribute("aria-pressed",String(orbitAvoid));
+  $("rudderLeft").hidden=$("rudderRight").hidden=!orbitCruise;
+  $("boost").disabled=!!orbitCruise;$("mobileBrake").disabled=!!orbitCruise;
+  status.textContent=orbitCruise?"ORBIT CRUISE · "+fmt(p.speed*3.6)+" km/h · "+(orbitAvoid?"AUTO AVOID ON":"AUTO AVOID OFF"):orbitLock? "ORBIT LOCKED · " + formatDistance(orbitLock.alt) + " · " + fmt(p.speed * 3.6) + " km/h" + (orbitLock.alt <= cfg.maxHeight + 1.1 ? " · TERRAIN POSSIBLE" : "") : orbitNotice;
   button.setAttribute("aria-pressed", String(!!orbitLock));
-  button.textContent = orbitLock ? "RELEASE" : "ORBIT";
+  button.textContent=orbitLock?"RELEASE":"ORBIT";if(orbitLock&&orbitAvoid)status.textContent+=" · AUTO AVOID";
   button.disabled = !orbitLock && (!active || !launched || crashed || p.grounded);
   syncThrottle();
   syncBrake();
@@ -5937,7 +6038,7 @@ function organizeSettings() {
 }
 
 async function startFlightLab(kind){if(!settingsOpen)return;await closeSettings();if(loadingGame)return;return beginFlight("lab",kind);}
-function spawnFlightLab(kind){
+function spawnFlightLab(kind){clearOrbitModes();
   // Find a reproducible low-altitude location to give the pilot room to recover.
   const R = radius();
   let x = player.x, z = player.z, h = groundHeight(x, z);
@@ -6845,7 +6946,7 @@ function buildSettings() {
   range(controls, "Brake throttle", 0, 1, .01, () => cfg.brakeThrottle, v => setBrakeThrottle(v), v => Math.round(v * 100) + "%");
   range(cameraControls, "Switch speed tape to Mach at", .5, 1, .05, () => cfg.machSwitch, v => cfg.machSwitch = v, v => "M " + v.toFixed(2));
   range(cameraControls, "Mouse yoke full-deflection travel", 40, 300, 5, () => cfg.yokeRange, v => cfg.yokeRange = v, v => v + " px");
-  small(controls, "Left drag or left stick adjusts the camera offset in yaw and pitch without moving the character. The velocity-following chase camera recenters after look input ends in flight. Right drag acts like an analog WASD controller: up/down walks forward/back on the ground or dives/pulls up in flight; left/right turns on the ground or banks in flight; Alt / Hold brake slows actual velocity. Adjust live throttle with Q/E or the HUD; hold Space/BOOST, or toggle continuous boost with B. O / ORBIT holds altitude; throttle or flight input releases it. Terrain impacts remain enabled.");
+  small(controls, "Left drag or left stick adjusts the camera offset in yaw and pitch without moving the character. The velocity-following chase camera recenters after look input ends in flight. Right drag acts like an analog WASD controller: up/down walks forward/back on the ground or dives/pulls up in flight; left/right turns on the ground or banks in flight; Alt / Hold brake slows actual velocity. Adjust live throttle with Q/E or the HUD; hold Space/BOOST, or toggle continuous boost with B. O / ORBIT holds altitude; I toggles Orbit Cruise; Q/E steer yaw without banking in Cruise; U toggles automatic orbit terrain avoidance. Terrain impacts remain enabled.");
   let touch = field("Mobile touch controls");
   range(touch, "Radial dead zone", .05, .35, .01, () => cfg.touchDeadzone, v => cfg.touchDeadzone = v, v => Math.round(v * 100) + "%");
   range(touch, "Directional (cross-axis) dead zone", 0, .3, .01, () => cfg.touchAxisDeadzone, v => cfg.touchAxisDeadzone = v, v => Math.round(v * 100) + "%");
@@ -6934,8 +7035,7 @@ addEventListener("keydown", e => {
     if (orbitLock && active) releaseOrbit();
     pathStamp = -Infinity;
   }
-  if (k === "q" || k === "e") {
-    e.preventDefault();
+  if(k==="q"||k==="e"){e.preventDefault();if(orbitCruise){keys[k]=true;return;}
     setThrottle(cfg.throttle + (k === "e" ? .05 : -.05));
     saveSettings();
     return;
@@ -6944,7 +7044,7 @@ addEventListener("keydown", e => {
   if ([ " ", "arrowup", "arrowdown", "arrowleft", "arrowright", "enter" ].includes(k)) e.preventDefault();
   if (orbitLock && active && [ "w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright", " " ].includes(k)) releaseOrbit();
   if (e.repeat) return;
-  if (k === "o") toggleOrbit();
+  if(k==="o")toggleOrbit();if(k==="i")toggleOrbitCruise();if(k==="u")toggleOrbitAvoid();
   if (k === "b") toggleBoostLatch();
   if (k === "enter" && !active) launch();
   if (k === "l" && !launched && !active) walkLaunch();
@@ -7138,7 +7238,10 @@ $("throttleUp").onclick = () => {
 
 $("boostLatch").onclick = toggleBoostLatch;
 
-$("orbitToggle").onclick = toggleOrbit;
+$("orbitToggle").onclick=toggleOrbit;
+$("orbitCruiseToggle").onclick=toggleOrbitCruise;
+$("orbitAvoidToggle").onclick=toggleOrbitAvoid;
+bindOrbitRudder("rudderLeft",-1);bindOrbitRudder("rudderRight",1);
 
 $("launch").onclick = launch;
 
@@ -7539,7 +7642,7 @@ async function waitTerrain(title,start,end,nearGround){
     await nextPaint();
   }
 }
-function prepareWorldMenu(boot=false){
+function prepareWorldMenu(boot=false){clearOrbitModes();orbitLock=null;
   if(loadingGame)return;
   active=launched=crashed=startingFlight=worldPreparing=false;
   player=undefined;pendingTerrainRefresh=0;last=0;clearTouch();
@@ -7570,7 +7673,7 @@ function altitudeRequest(value, ground) {
   };
 }
 
-function spawnAltitude(y) {
+function spawnAltitude(y){clearOrbitModes();
   const x = player.x, z = player.z, yaw = player.yaw || 0, ground = groundHeight(x, z), pitch = Math.PI / 2;
   clearTouch();
   orbitLock = null;

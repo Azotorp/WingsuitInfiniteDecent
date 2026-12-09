@@ -236,3 +236,13 @@ html.game-menu,body.game-menu{touch-action:pan-y}
 #msg .creditCopy{font-size:12px;line-height:1.5;color:#c5d7e3}
 #msg .creditCopy p{font-size:inherit;text-align:left;margin:8px 0}
 #msg .creditCopy a{color:#a9d9ff;text-decoration:underline;overflow-wrap:anywhere;touch-action:manipulation}
+
+/* Orbital flight controls: keep the yaw buttons separate from the sticks. */
+#orbitCruiseToggle[hidden],#orbitAvoidToggle[hidden],#rudderLeft[hidden],#rudderRight[hidden]{display:none!important}
+#orbitCruiseToggle[aria-pressed=true],#orbitAvoidToggle[aria-pressed=true],#rudderLeft[aria-pressed=true],#rudderRight[aria-pressed=true]{background:#216b62cc!important;border-color:#a3ffde!important}
+@media(pointer:coarse){
+ #touchActions #orbitCruiseToggle{left:auto;right:calc(var(--right-safe) + var(--stick-size) + 8px);bottom:calc(var(--action-base) + 2 * (var(--action-size) + 8px))}
+ #touchActions #orbitAvoidToggle{left:auto;right:calc(var(--right-safe) + var(--stick-size) + 8px);bottom:calc(var(--action-base) + 3 * (var(--action-size) + 8px))}
+ #touchActions #rudderLeft{left:calc(var(--left-safe) + (var(--stick-size) - var(--action-size))/2);bottom:calc(max(14px,env(safe-area-inset-bottom)) + var(--stick-size) + 8px)}
+ #touchActions #rudderRight{right:calc(var(--right-safe) + (var(--stick-size) - var(--action-size))/2);bottom:calc(max(14px,env(safe-area-inset-bottom)) + var(--stick-size) + 8px)}
+}
