@@ -3863,9 +3863,14 @@ const skyVS = `precision ${precision} float;attribute vec2 a;varying vec2 uv;voi
 
 const skyFS = `precision ${precision} float;varying vec2 uv;uniform vec3 fwd;uniform vec3 right;uniform vec3 up;uniform vec2 scale;uniform mat3 starWorld;uniform float starsOn;uniform float starPixel;
 ${atmosphereGLSL}
-float starHash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
-float stars(vec3 ray){vec3 q=normalize(starWorld*ray);vec2 uvS=vec2(atan(q.z,q.x)/6.2831853+.5,asin(clamp(q.y,-1.,1.))/3.14159265+.5)*vec2(720.,360.);vec2 id=floor(uvS),f=fract(uvS);float seed=starHash(id);vec2 point=.22+.56*vec2(starHash(id+17.),starHash(id+43.));vec2 delta=f-point;delta.x*=max(.12,sqrt(max(0.,1.-q.y*q.y)));float r=clamp(starPixel*114.6,.025,.16);float glow=1.-smoothstep(r*.35,r*1.2,length(delta));return step(.982,seed)*glow*(.28+.72*starHash(id+91.));}
-void main(){vec3 ray=normalize(fwd+right*uv.x*scale.x+up*uv.y*scale.y);vec3 sun=normalize(vec3(-.65,.78,-.4));float col=atmosphereColumn(ray,1.e12);vec3 c=scatterDepth(col,ray,sun);float brightness=max(max(c.r,c.g),c.b);float sunDot=dot(ray,sun);float starVisibility=(1.-smoothstep(.001,.035,brightness))*(1.-smoothstep(.94,.997,sunDot));c+=vec3(.85,.91,1.)*stars(ray)*starVisibility*starsOn;float disc=smoothstep(.999983,.999991,sunDot);c+=vec3(1.,.96,.86)*disc;gl_FragColor=vec4(clamp(c,0.,1.),1.);}`;
+// Direction-only universe: no assets, position parallax, or UV seams.
+float cosmosHash(vec3 p){p=fract(p*.1031);p+=dot(p,p.yzx+19.19);return fract((p.x+p.y)*p.z);}
+float cosmosNoise(vec3 p){vec3 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(mix(cosmosHash(i),cosmosHash(i+vec3(1,0,0)),f.x),mix(cosmosHash(i+vec3(0,1,0)),cosmosHash(i+vec3(1,1,0)),f.x),f.y),mix(mix(cosmosHash(i+vec3(0,0,1)),cosmosHash(i+vec3(1,0,1)),f.x),mix(cosmosHash(i+vec3(0,1,1)),cosmosHash(i+vec3(1,1,1)),f.x),f.y),f.z);}
+float cosmosCloud(vec3 p){return .56*cosmosNoise(p)+.28*cosmosNoise(p*2.07+13.)+.11*cosmosNoise(p*4.19-7.)+.05*cosmosNoise(p*8.31+3.);}
+vec3 cosmosStars(vec3 q,float n,float density,float power){vec3 p=q*n+vec3(31.7,17.2,53.9),id=floor(p),f=fract(p);float h=cosmosHash(id);if(h>density)return vec3(0.);vec3 center=.25+.5*vec3(cosmosHash(id+11.),cosmosHash(id+23.),cosmosHash(id+37.));float b=cosmosHash(id+47.);float r=mix(.055,.20,b*b*b);float aa=max(.015,starPixel*n*.65);float d=length(f-center);float glow=1.-smoothstep(max(0.,r-aa),min(.25,r+aa),d);float coverage=min(1.,r*r/max(r*r,aa*aa));vec3 tint=mix(vec3(.64,.79,1.),vec3(1.,.78,.55),cosmosHash(id+59.));return tint*glow*coverage*mix(.18,1.,b*b)*power;}
+vec3 cosmosGalaxy(vec3 q,vec3 center,float angularSize,float tilt,float spin,float kind){center=normalize(center);float face=dot(q,center);if(face<.94)return vec3(0.);vec3 x=normalize(cross(vec3(0.,1.,0.),center)),y=cross(center,x);vec2 p=vec2(dot(q,x),dot(q,y))/(max(.01,face)*angularSize);p=mat2(cos(spin),-sin(spin),sin(spin),cos(spin))*p;p.y/=tilt;float r=length(p);if(r>1.35)return vec3(0.);float edge=1.-smoothstep(.70,1.25,r);float core=exp(-r*9.)*.78;float disk=exp(-r*3.4);float angle=atan(p.y,p.x);float arms=.5+.5*cos(angle*2.-log(max(.045,r))*5.+spin);arms=pow(arms,3.);float grain=cosmosNoise(vec3(p*18.,spin*8.));float spiral=mix(.20,.95,arms)*mix(.55,1.25,grain);float body=disk*mix(spiral,.7,kind)*edge;return vec3(1.,.78,.52)*core+vec3(.42,.58,.88)*body*.50;}
+vec3 cosmos(vec3 q){vec3 normal=normalize(vec3(.27,.87,-.41));float lat=dot(q,normal);float cloud=cosmosCloud(q*8.+11.);float detail=cosmosCloud(q*29.-19.);float bLat=(lat+(cloud-.5)*.12)*7.5,nLat=(lat+(detail-.5)*.08)*19.;float broad=exp(-bLat*bLat),narrow=exp(-nLat*nLat);float bulge=.35+.65*pow(max(0.,dot(q,normalize(vec3(.83,-.15,.61)))),2.);float dust=smoothstep(.34,.63,detail);float lane=narrow*mix(.28,1.,dust);vec3 c=vec3(.006,.009,.017)*cloud;c+=broad*bulge*mix(vec3(.037,.045,.078),vec3(.21,.145,.083),cloud)*(.25+.75*dust);c+=lane*bulge*vec3(.14,.115,.078)*cloud;float emission=pow(max(0.,cloud-.39)*1.63,2.)*broad*(.35+.65*detail);c+=emission*mix(vec3(.24,.035,.075),vec3(.038,.12,.30),detail);c+=cosmosStars(q,42.,.20,1.05);c+=cosmosStars(q,127.,.17,.75);c+=cosmosStars(q,385.,.11+.25*broad,.53);c+=cosmosGalaxy(q,vec3(-.82,.42,.39),.10,.62,.7,0.);c+=cosmosGalaxy(q,vec3(.24,.69,-.68),.077,.85,2.1,0.);c+=cosmosGalaxy(q,vec3(.82,-.44,-.32),.060,.28,.4,.65);c+=cosmosGalaxy(q,vec3(-.30,-.65,-.69),.085,.75,1.3,1.);c+=cosmosGalaxy(q,vec3(.14,.38,.91),.055,.5,2.4,0.);return c;}
+void main(){vec3 ray=normalize(fwd+right*uv.x*scale.x+up*uv.y*scale.y);vec3 sun=normalize(vec3(-.65,.78,-.4));float col=atmosphereColumn(ray,1.e12);vec3 c=scatterDepth(col,ray,sun);float brightness=max(max(c.r,c.g),c.b);float sunDot=dot(ray,sun);float visibility=starsOn*(1.-smoothstep(.008,.11,brightness))*(1.-smoothstep(.94,.997,sunDot));if(visibility>.001)c+=cosmos(normalize(starWorld*ray))*visibility;float disc=smoothstep(.999983,.999991,sunDot);c+=vec3(1.,.96,.86)*disc;gl_FragColor=vec4(clamp(c,0.,1.),1.);}`;
 
 const skyProg = gl.createProgram();
 
@@ -4159,7 +4164,7 @@ function drawSky(eye, target, aspect, fov, up = [ 0, 1, 0 ], B, atmosphere) {
   gl.uniform2f(skyLoc.scale, t * aspect, t);
   bindAtmosphere(atmosphereSkyLoc, atmosphere);
   gl.uniformMatrix3fv(skyLoc.starWorld, false, [ ...B[0], ...B[1], ...B[2] ]);
-  gl.uniform1f(skyLoc.starsOn, cfg.spaceStars ? 1 : 0);
+  gl.uniform1f(skyLoc.starsOn, cfg.spaceStars ? smooth((atmosphere.altitude * atmosphere.H - 25e3) / 55e3) : 0);
   gl.uniform1f(skyLoc.starPixel, 2 * t / Math.max(1, canvas.height));
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   gl.disableVertexAttribArray(skyLoc.a);
@@ -6676,8 +6681,8 @@ function buildSettings() {
   range(phy, "Sea-level air density", 0, 5, .025, () => cfg.airDensity0, v => cfg.airDensity0 = v, v => v.toFixed(3) + " kg/m³");
   range(phy, "Atmosphere scale height", 1e3, 4e4, 100, () => cfg.airScaleHeight, v => cfg.airScaleHeight = v, v => formatDistance(v));
   range(phy, "Light scattering intensity", 0, 3, .05, () => cfg.atmosphereScattering, v => cfg.atmosphereScattering = v, v => v.toFixed(2) + "×");
-  check(phy, "Stars in dark sky", () => cfg.spaceStars, v => cfg.spaceStars = v);
-  small(phy, "Spherical optical paths link sky and terrain haze to the configured density. Exponential air is rendered to 16 scale heights; the constant-density sandbox uses a finite visual shell. The sun and starfield remain visible in vacuum.");
+  check(phy, "Procedural space sky", () => cfg.spaceStars, v => cfg.spaceStars = v);
+  small(phy, "Spherical optical paths link sky and terrain haze to the configured density. Exponential air is rendered to 16 scale heights; the constant-density sandbox uses a finite visual shell. Space fades in from 25 to 80 km above sea level, including in vacuum. The sun is always enabled.");
   small(phy, "Terminal speed is an outcome of forces, not a configured target. The exponential atmosphere is a game approximation.");
   let aero = field("Flight model · baseline");
   small(aero, "One aerodynamic force model. Experimental baseline; coefficients are locked for the first playtests.");
