@@ -63,7 +63,7 @@ const numberLimits = {
   airDensity0: [ 0, 5 ],
   airScaleHeight: [ 1e3, 4e4 ],
   brakeDrag: [ 0, 3 ],
-  flightInputTime: [ .03, .5 ],
+  flightInputTime:[.03,.5],flightRecovery:[0,1],
   settingsColumns: [ 1, 8 ],
   maxHeight: [ 0, 1e5 ],
   seed: [ -2147483648, 2147483647 ],
@@ -252,7 +252,7 @@ function normalizeSettings(saved, strict = false) {
   }
   if (strict && !known) throw Error("No recognized Infinite Descent settings");
   if (saved.flightModelVersion !== 1) {
-    for (const k of [ "pilotMass", "wingArea", "terminalMode", "airDensity0", "airScaleHeight", "brakeDrag", "flightInputTime", "brakeMode", "brakeStrength", "brakeThrottle", "boost", "throttle" ]) result[k] = defaults[k];
+    for (const k of [ "pilotMass", "wingArea", "terminalMode", "airDensity0", "airScaleHeight", "brakeDrag", "flightInputTime","flightRecovery","brakeMode", "brakeStrength", "brakeThrottle", "boost", "throttle" ]) result[k] = defaults[k];
   }
   result.flightModelVersion = 1;
   result.prediction = false;
@@ -1951,38 +1951,42 @@ function flightAuthority(p, powered = false) {
   };
 }
 
-function controlAttitude(p, dt, turn, dive, powered = false, braking = false) {
-  let a = bodyFrame(p), env = flightAuthority(p, powered), c = p.flightControl || (p.flightControl = {
-    pitch: 0, roll: 0, pitchRate: 0, rollRate: 0, yawRate: 0
-  });
-  const response = 1 - Math.exp(-dt / Math.max(.03, cfg.flightInputTime));
-  c.pitch = mix(c.pitch, dive, response);
-  c.roll = mix(c.roll, turn, response);
-  // A normal jump is a feet-first ballistic hop, not a wingsuit command.
-  if (p.takeoff && !powered) {
-    if (p.jumping) {
-      c.pitch = c.roll = c.pitchRate = c.rollRate = c.yawRate = 0;
-      p.attitude = rotateBody(levelFrame(p.departureYaw), -Math.PI / 2, 0);
-    } else {
-      // Keep turning into the leap while the suit unfolds immediately.
-      p.departureYaw = wrapAngle(p.departureYaw - turn * dt * 1.8);
-      const t = smooth(clamp(((p.jumpAge || 0) + dt) / .32, 0, 1));
-      p.attitude = levelFrame(p.departureYaw, mix(-Math.PI / 2 + .08, 12 * Math.PI / 180, t));
-      c.pitchRate = c.rollRate = c.yawRate = 0;
-    }
-    syncAttitudeReadouts(p);
-    return;
+function controlAttitude(p,dt,turn,dive,powered=false,braking=false){
+  const a=bodyFrame(p),env=flightAuthority(p,powered);
+  const c=p.flightControl||(p.flightControl={pitch:0,roll:0,pitchRate:0,rollRate:0,yawRate:0});
+  const response=1-Math.exp(-dt/Math.max(.03,cfg.flightInputTime));
+  c.pitch=mix(c.pitch,dive,response);c.roll=mix(c.roll,turn,response);
+  if(p.takeoff&&!powered){
+    if(p.jumping){c.pitch=c.roll=c.pitchRate=c.rollRate=c.yawRate=0;p.attitude=rotateBody(levelFrame(p.departureYaw),-Math.PI/2,0);}
+    else{p.departureYaw=wrapAngle(p.departureYaw-turn*dt*1.8);const t=smooth(clamp(((p.jumpAge||0)+dt)/.32,0,1));p.attitude=levelFrame(p.departureYaw,mix(-Math.PI/2+.08,12*Math.PI/180,t));c.pitchRate=c.rollRate=c.yawRate=0;}
+    syncAttitudeReadouts(p);return;
   }
-  // Player commands angular rates; neutral input holds the actual suit frame.
-  // Airflow still changes velocity through lift, side force and drag.
-  const full = powered || airDensity(p.y) < 1e-8;
-  const pitchTarget = c.pitch * (full ? 1.65 : mix(.3, 1.65, env.authority));
-  const rollTarget = -c.roll * (full ? 2.1 : 2.2 * env.authority);
-  const rateResponse = 1 - Math.exp(-dt / .1);
-  c.pitchRate = dive === 0 ? 0 : mix(c.pitchRate, pitchTarget, rateResponse);
-  c.rollRate = turn === 0 ? 0 : mix(c.rollRate, rollTarget, rateResponse);
-  c.yawRate = 0;
-  p.attitude = rotateBody(a, c.pitchRate * dt, c.rollRate * dt, 0);
+  // Body-axis moment approximation; never directly rotate the velocity.
+  const rho=airDensity(p.y),air=rho>1e-8&&env.speed>.1,q=air?env.q:0;
+  const pressure=q/(q+450),act=powered||rho<=1e-8?1:0;
+  const assist=clamp(cfg.flightRecovery??1,0,1);
+  const moment=(cfg.wingArea/1.4)*(85/Math.max(1,cfg.pilotMass))/Math.max(.2,cfg.pilotScale/1.8);
+  const effort=clamp(moment,.15,2)*pressure;
+  const v=air?mul(p.vel,1/env.speed):a.f;
+  const forward=dot(v,a.f),normal=dot(v,a.u),side=dot(v,a.r);
+  const alpha=Math.atan2(-normal,forward),beta=Math.atan2(side,Math.hypot(forward,normal));
+  const neutralPitch=1-smooth(clamp(Math.abs(dive)/.12,0,1)),neutralRoll=1-smooth(clamp(Math.abs(turn)/.12,0,1));
+  // Neutral maintains deliberate pitch/bank; only extreme attitudes get recovery.
+  const pitchRecovery=Math.sign(alpha)*Math.max(0,Math.abs(alpha)-65*Math.PI/180)*neutralPitch*assist*2;
+  const bank=Math.hypot(a.f[0],a.f[2])>.08?Math.atan2(-a.r[1],a.u[1]):0;
+  const bankRecovery=-Math.sign(bank)*Math.max(0,Math.abs(bank)-100*Math.PI/180)*neutralRoll*Math.max(0,2*assist-1)*2.5;
+  // Positive roll tips lift right, matching D/right input.
+  const pitchTorque=effort*(2.4*c.pitch+pitchRecovery)+act*2.3*c.pitch;
+  const rollTorque=effort*(3*c.roll+bankRecovery)+act*2.7*c.roll;
+  const yawTorque=effort*(1.8*beta+.18*c.roll);
+  const integrate=(rate,torque,damping,cap)=>{const decay=Math.exp(-damping*dt);return clamp(rate*decay+torque*(1-decay)/damping,-cap,cap);};
+  const damping=.12+pressure*2.1+act*1.8;
+  c.pitchRate=integrate(c.pitchRate,pitchTorque,damping,1.6);
+  c.rollRate=integrate(c.rollRate,rollTorque,damping*.85,1.9);
+  c.yawRate=integrate(c.yawRate,yawTorque,damping*1.2,.9);
+  // Simultaneous axis-angle increment, equivalent to quaternion integration.
+  const omega=add(add(mul(a.r,c.pitchRate),mul(a.u,c.yawRate)),mul(a.f,-c.rollRate)),speed=Math.hypot(...omega);
+  if(speed>1e-9){const axis=mul(omega,1/speed),angle=speed*dt;p.attitude=orthogonalFrame(rotateAround(a.f,axis,angle),rotateAround(a.r,axis,angle));}else p.attitude=a;
   syncAttitudeReadouts(p);
 }
 
@@ -3004,17 +3008,14 @@ function physicsStep(dt){let p=player;if(orbitCruise){orbitCruiseStep(p,dt);retu
 }
 // Original articulated proxy; local geometry is transformed into flight orientation.
 
-function proxyPilotMesh(p) {
-  let v = [], ix = [];
-  let forward = norm([ Math.sin(p.yaw) * Math.cos(p.pitch), -Math.sin(p.pitch), Math.cos(p.yaw) * Math.cos(p.pitch) ]), right = norm(cross(forward, [ 0, 1, 0 ])), up = norm(cross(right, forward));
-  let r = add(mul(right, Math.cos(p.bank)), mul(up, Math.sin(p.bank))), u = add(mul(up, Math.cos(p.bank)), mul(right, -Math.sin(p.bank)));
+function proxyPilotMesh(p){let v=[],ix=[];const frame=bodyFrame(p),forward=frame.f,right=frame.r,r=frame.r,u=frame.u;
   let base = [ 0, 0, 0 ];
   let transform = a => {
     if (p.grounded) {
       let gait = Math.sin(p.walkingPhase) * Math.min(1, p.speed / 3) * Math.max(0, -a[2] - .3) * Math.sign(a[0]);
       return add(base, add(add(mul(right, a[0] * .42), mul([ 0, 1, 0 ], a[2] * .88)), mul(forward, a[1] + gait)));
     }
-    return add(base, add(add(mul(r, a[0]), mul(u, a[1])), mul(forward, a[2])));
+    return add(base, add(add(mul(r, a[0]), mul(u, a[1])), mul(forward,a[2]+.12)));
   };
   function tri(a, b, c, color) {
     a = transform(a);
@@ -3260,7 +3261,7 @@ function pilotSkin(asset, pose) {
 }
 
 function pilotTransform(asset, p, pose) {
-  let g = p.grounded ? 1 : 0, scale = cfg.pilotScale / (asset.length || 8.873061), cy = asset.centerY ?? 4.15, cz = asset.centerZ ?? -.656386, angle = g * Math.PI / 2, c = Math.cos(angle), s = Math.sin(angle), frame = bodyFrame(p), forward = frame.f, r = frame.r, u = frame.u;
+  let g = p.grounded ? 1 : 0, scale = cfg.pilotScale / (asset.length || 8.873061), cy = asset.centerY ?? 4.15, cz=(asset.centerZ??-.656386)-(g?0:(asset.length||8.873061)*.075),angle=g*Math.PI/2, c = Math.cos(angle), s = Math.sin(angle), frame = bodyFrame(p), forward = frame.f, r = frame.r, u = frame.u;
   // Upright takeoff already rotates the physical body frame; do not rotate it twice.
   function orient(q) {
     let x = -q[0], y = -q[1] * c + q[2] * s, z = q[1] * s + q[2] * c;
@@ -3970,7 +3971,7 @@ function drawImportedPilot(p, vp, eye) {
   gl.uniformMatrix4fv(P.u.vp, false, vp);
   gl.uniformMatrix3fv(P.u.modelBasis, false, [ ...x, ...y, ...z ]);
   gl.uniform3fv(P.u.modelOffset, offset);
-  gl.uniform3fv(P.u.pivot, m.center);
+  gl.uniform3fv(P.u.pivot,p.grounded?m.center:[m.center[0],m.center[1]-m.height*.075,m.center[2]]);
   gl.uniform1f(P.u.modelScale, scale);
   gl.uniform1f(P.u.fold, fold);
   if (m.rig) gl.uniformMatrix4fv(P.u["bones[0]"], false, m.rig.matrices);
@@ -5284,22 +5285,19 @@ function predictVelocity(v, y, f, dt, powered, stalled, braking = false, bank = 
 function forecastStepSize(p, powered, turn, dive, holdPosture, t) {
   let safe = Math.min(.05, gravityTimeStep(p.y), boosterTimeStep(powered));
   if (t < .15 || p.takeoff || p.jumping) return Math.min(safe, AIR_STEP);
-  let angular = holdPosture ? 0 : Math.PI / 180 * cfg.steering * (Math.abs(turn) * cfg.rollRate + Math.abs(dive) * cfg.pitchRate);
+  let angular=Math.hypot(p.flightControl?.pitchRate||0,p.flightControl?.rollRate||0,p.flightControl?.yawRate||0)+Math.abs(turn)*1.9+Math.abs(dive)*1.6;
   let speed = Math.max(1, Math.hypot(...p.vel)), curvature = Math.max(0, p.gLoad || 0) * 9.81 / speed;
   let acceleration = Math.max(gravityAt(p.y), powered ? cfg.boost * cfg.throttle : 0, p.aero?.drag || 0);
   return Math.min(safe, .045 / Math.max(.001, angular, curvature), Math.max(AIR_STEP, .08 * speed / Math.max(.1, acceleration)));
 }
 // When controls are neutral, forecast the same natural trim as live flight.
 
-function forecastFixedBody(p, powered, controls, mode) {
-  return mode === "posture" && !p.takeoff && !p.jumping && (powered || cfg.turnRealism === 0 || airDensity(p.y) < 1e-8) && (powered || Math.abs(controls.turn) >= .04 || Math.abs(controls.dive) >= .04);
-}
-
+function forecastFixedBody(p,powered,controls,mode){return false;}
 function predictFlight(p, powered, braking = false, controls = flightControls(), mode = cfg.predictionMode) {
   let pose = {
     ...p,
     vel: p.vel.slice(), flightControl: p.flightControl ? {...p.flightControl} : null, attitude: bodyFrame(p), grounded: false
-  }, points = [ world([ p.x, p.y, p.z ]) ], speeds = [ Math.hypot(...p.vel) ], times = [ 0 ], t = 0, distance = 0, horizon = cfg.predictionSeconds, collisionChecks = 0, turn = controls.turn, dive = controls.dive, holdPosture = forecastFixedBody(p, powered, controls, mode);
+  }, points = [ world([ p.x, p.y, p.z ]) ], speeds = [ Math.hypot(...p.vel) ], times = [ 0 ], t = 0, distance = 0, horizon = cfg.predictionSeconds, collisionChecks = 0, turn=mode==="held"?controls.turn:0,dive=mode==="held"?controls.dive:0,holdPosture=forecastFixedBody(p, powered, controls, mode);
   for (let k = 0; k < 18e3 && t < horizon - 1e-7; k++) {
     let dt = Math.min(horizon - t, forecastStepSize(pose, powered, turn, dive, holdPosture, t));
     if (!(dt > 0)) break;
@@ -5348,7 +5346,7 @@ function refreshPrediction(p) {
     return;
   }
   if (tapeRunStart === null || p.distance < tapeRunStart) tapeRunStart = p.distance;
-  let now = performance.now(), powered = boostOn(), braking = brakeOn(), controls = flightControls(), posture = forecastFixedBody(p, powered, controls, cfg.predictionMode), frame = bodyFrame(p), key = [ cfg.predictionMode, ...[ ...frame.f, ...frame.r ].map(v => Math.round(v * 100)), ...p.vel.map(v => Math.round(v * 2)), Math.round((p.rangeTrim || 0) * 10), Math.round(controls.turn * 50), Math.round(controls.dive * 50), !!orbitLock, orbitLock?.alt, powered, braking, cfg.brakeStrength, cfg.brakeThrottle, cfg.predictionSeconds, cfg.terminalMode, gravityConfigKey(), cfg.turnRealism, cfg.terminal, cfg.multiplier, cfg.boost, cfg.throttle, cfg.aeroCalibration, cfg.pilotMass, cfg.wingArea, cfg.wingIncidence, cfg.stallAngle, cfg.liftSlope, cfg.parasiteDrag, cfg.inducedDrag, cfg.dragRealism, cfg.brakeMode, cfg.brakeFlare, cfg.maxG, cfg.stallAuto, cfg.pitchRate, cfg.rollRate, cfg.coordination, cfg.passiveTumble, cfg.glideTrim, cfg.normalBankLimit, cfg.acroLiftReserve, cfg.airflowAlignment, cfg.autoBankRecovery, cfg.neutralPathHold, !!p.takeoff ].join(",");
+  let now = performance.now(), powered = boostOn(), braking = brakeOn(), controls = flightControls(), posture = forecastFixedBody(p, powered, controls, cfg.predictionMode), frame = bodyFrame(p), key = [ cfg.predictionMode, ...[ ...frame.f, ...frame.r ].map(v => Math.round(v * 100)), ...p.vel.map(v => Math.round(v * 2)), cfg.flightRecovery,Math.round((p.flightControl?.pitchRate||0)*100),Math.round((p.flightControl?.rollRate||0)*100),Math.round((p.flightControl?.yawRate||0)*100),Math.round((p.rangeTrim||0)*10),Math.round(controls.turn*50), Math.round(controls.dive * 50), !!orbitLock, orbitLock?.alt, powered, braking, cfg.brakeStrength, cfg.brakeThrottle, cfg.predictionSeconds, cfg.terminalMode, gravityConfigKey(), cfg.turnRealism, cfg.terminal, cfg.multiplier, cfg.boost, cfg.throttle, cfg.aeroCalibration, cfg.pilotMass, cfg.wingArea, cfg.wingIncidence, cfg.stallAngle, cfg.liftSlope, cfg.parasiteDrag, cfg.inducedDrag, cfg.dragRealism, cfg.brakeMode, cfg.brakeFlare, cfg.maxG, cfg.stallAuto, cfg.pitchRate, cfg.rollRate, cfg.coordination, cfg.passiveTumble, cfg.glideTrim, cfg.normalBankLimit, cfg.acroLiftReserve, cfg.airflowAlignment, cfg.autoBankRecovery, cfg.neutralPathHold, !!p.takeoff ].join(",");
   let inputEdge = !prediction.controls || prediction.posture !== posture || powered !== prediction.powered || braking !== prediction.braking || controls.dive !== prediction.controls.dive && (controls.dive === 0 || Math.abs(controls.dive) === 1 || prediction.controls.dive === 0) || controls.turn !== prediction.controls.turn && (controls.turn === 0 || Math.abs(controls.turn) === 1 || prediction.controls.turn === 0);
   let changed = key !== pathKey, interval = Math.max(changed ? mobile ? 25 : 16 : mobile ? 60 : 33, pathComputeMs * (mobile ? 2.5 : 1.6));
   if (!inputEdge && now - pathStamp < interval) return;
@@ -5768,7 +5766,7 @@ function drawInstruments(p) {
   let aero = p.aero;
   if (aero && !orbitLock && !p.takeoff) {
     let env = flightAuthority(p, boostOn()), warning = p.stalled ? " · STALL" : aero.rho > 1e-8 && aero.lift < gravityAt(p.y) * .55 && p.speed < 45 ? " · LOW LIFT" : "";
-    txt("AOA " + (aero.alpha * 180 / Math.PI).toFixed(1) + "° · L/D " + (Number.isFinite(aero.ld) ? aero.ld.toFixed(1) : "∞") + " · RESERVE " + env.available.toFixed(1) + "G" + warning, cx, H * (mobile ? .65 : .735), "center", warning ? "#ffe16d" : muted);
+    txt("AOA " + (aero.alpha * 180 / Math.PI).toFixed(1) +"° · β "+(aero.beta*180/Math.PI).toFixed(1)+"° · L/D "+ (Number.isFinite(aero.ld) ? aero.ld.toFixed(1) : "∞") + " · RESERVE " + env.available.toFixed(1) + "G" + warning, cx, H * (mobile ? .65 : .735), "center", warning ? "#ffe16d" : muted);
   }
   txt("PITCH " + pitch.toFixed(1) + "°", cx, H * (mobile ? .69 : .77), "center");
   txt("V/S " + (p.vel[1] >= 0 ? "+" : "") + p.vel[1].toFixed(1) + " m/s  ·  BANK " + Math.round(p.bank * 180 / Math.PI) + "°", cx, H * (mobile ? .73 : .8), "center", muted);
@@ -6899,9 +6897,10 @@ function buildSettings() {
   }, v => v.toFixed(2) + " m²");
   updateTrim();
   range(aero, "Input response time", .03, .5, .01, () => cfg.flightInputTime, v => cfg.flightInputTime = v, v => Math.round(v * 1e3) + " ms");
-  small(aero, "W dives, S flares, A/D banks. Body attitude and velocity remain independent. Releasing input returns posture toward aerodynamic trim through damped rotation, not a path correction. Powered and vacuum controls rotate the body; thrust follows the body axis.");
+  range(aero,"Extreme attitude recovery",0,1,.5,()=>cfg.flightRecovery??1,v=>cfg.flightRecovery=v,v=>v===1?"Assisted":v===.5?"Natural":"Unassisted");
+  small(aero,"W dives, S flares, A/D banks. Body attitude and velocity remain independent. Angular momentum decays naturally; extreme-attitude recovery is optional. Powered and vacuum controls use a sandbox attitude actuator; thrust follows the body axis.");
   buttons(aero, [ [ 0, "Reset flight baseline" ] ], () => {
-    for (let k of [ "pilotMass", "wingArea", "terminalMode", "airDensity0", "airScaleHeight", "brakeDrag", "flightInputTime", "brakeMode", "brakeStrength", "brakeThrottle", "boost", "throttle" ]) cfg[k] = defaults[k];
+    for (let k of [ "pilotMass", "wingArea", "terminalMode", "airDensity0", "airScaleHeight", "brakeDrag", "flightInputTime","flightRecovery","brakeMode", "brakeStrength", "brakeThrottle", "boost", "throttle" ]) cfg[k] = defaults[k];
     if (player) player.flightControl = null;
     buildSettings();
   });

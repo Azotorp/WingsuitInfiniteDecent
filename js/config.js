@@ -135,6 +135,7 @@ export const defaults = {
   "spaceStars": true,
   "brakeDrag": .55,
   "flightInputTime": .15,
+  "flightRecovery": 1,
   "gridTimeFast": [ .1, .1, .1, .1, .1, .1, .1, .1 ],
   "gridTimeFullFast": [ .5, .5, .5, .5, .5, .5, .5, .5 ],
   "gridTimeFullSlow": [ 5, 5, 5, 5, 5, 5, 5, 5 ],
