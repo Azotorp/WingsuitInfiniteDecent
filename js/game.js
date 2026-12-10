@@ -1953,38 +1953,36 @@ function flightAuthority(p, powered = false) {
 
 function controlAttitude(p, dt, turn, dive, powered = false, braking = false) {
   let a = bodyFrame(p), env = flightAuthority(p, powered), c = p.flightControl || (p.flightControl = {
-    pitch: 0,
-    roll: 0,
-    pitchRate: 0,
-    rollRate: 0,
-    yawRate: 0
+    pitch: 0, roll: 0, pitchRate: 0, rollRate: 0, yawRate: 0
   });
   const response = 1 - Math.exp(-dt / Math.max(.03, cfg.flightInputTime));
   c.pitch = mix(c.pitch, dive, response);
   c.roll = mix(c.roll, turn, response);
-  const v = env.speed > 1e-6 ? mul(p.vel, 1 / env.speed) : a.f, alpha = Math.atan2(-dot(v, a.u), dot(v, a.f)), side = dot(v, a.r);
-  let pitchTarget, rollTarget, yawTarget = 0;
-  if (powered || airDensity(p.y) < 1e-8) {
-    pitchTarget = c.pitch * 1.65;
-    rollTarget = -c.roll * 2.1;
-  } else if (p.takeoff) {
-    const falling = p.vel[1] < -3 && (p.jumpAge || 0) > .12;
-    pitchTarget = clamp(c.pitch * 1.5 + (falling ? 1.1 : 0), -1.65, 1.65);
-    rollTarget = -c.roll * 1.25;
-  } else {
-    const trim = FLIGHT_BASE.trim, requested = c.pitch >= 0 ? mix(trim, -3 * Math.PI / 180, c.pitch) : mix(trim, 20 * Math.PI / 180, -c.pitch);
-    const target = braking && cfg.brakeMode === "air" ? mix(requested, Math.max(requested, 21 * Math.PI / 180), cfg.brakeThrottle) : requested;
-    // Posture controller changes attitude, never velocity or a remembered path.
-    const strength = env.authority;
-    pitchTarget = clamp(wrapAngle(alpha - target) * 9, -2.1, 2.1) * strength + c.pitch * .3 * (1 - strength);
-    rollTarget = -c.roll * 2.2 * strength;
-    yawTarget = clamp(side * 3.5, -1.4, 1.4) * strength;
+  // A normal jump is a feet-first ballistic hop, not a wingsuit command.
+  if (p.takeoff && !powered) {
+    if (p.jumping) {
+      c.pitch = c.roll = c.pitchRate = c.rollRate = c.yawRate = 0;
+      p.attitude = rotateBody(levelFrame(p.departureYaw), -Math.PI / 2, 0);
+    } else {
+      // Keep turning into the leap while the suit unfolds immediately.
+      p.departureYaw = wrapAngle(p.departureYaw - turn * dt * 1.8);
+      const t = smooth(clamp(((p.jumpAge || 0) + dt) / .32, 0, 1));
+      p.attitude = levelFrame(p.departureYaw, mix(-Math.PI / 2 + .08, 12 * Math.PI / 180, t));
+      c.pitchRate = c.rollRate = c.yawRate = 0;
+    }
+    syncAttitudeReadouts(p);
+    return;
   }
+  // Player commands angular rates; neutral input holds the actual suit frame.
+  // Airflow still changes velocity through lift, side force and drag.
+  const full = powered || airDensity(p.y) < 1e-8;
+  const pitchTarget = c.pitch * (full ? 1.65 : mix(.3, 1.65, env.authority));
+  const rollTarget = -c.roll * (full ? 2.1 : 2.2 * env.authority);
   const rateResponse = 1 - Math.exp(-dt / .1);
-  c.pitchRate = mix(c.pitchRate, pitchTarget, rateResponse);
-  c.rollRate = mix(c.rollRate, rollTarget, rateResponse);
-  c.yawRate = mix(c.yawRate, yawTarget, rateResponse);
-  p.attitude = rotateBody(a, c.pitchRate * dt, c.rollRate * dt, c.yawRate * dt);
+  c.pitchRate = dive === 0 ? 0 : mix(c.pitchRate, pitchTarget, rateResponse);
+  c.rollRate = turn === 0 ? 0 : mix(c.rollRate, rollTarget, rateResponse);
+  c.yawRate = 0;
+  p.attitude = rotateBody(a, c.pitchRate * dt, c.rollRate * dt, 0);
   syncAttitudeReadouts(p);
 }
 
@@ -2640,7 +2638,7 @@ function beginGroundDeparture(p, jump) {
   p.departureYaw = p.yaw;
   if (!chaseFrame) chaseFrame = levelFrame(p.yaw);
   p.grounded = false;
-  p.attitude = rotateBody(levelFrame(p.yaw), -Math.PI / 2, 0);
+  p.attitude = levelFrame(p.yaw, -Math.PI / 2 + (jump ? 0 : .08));
   p.takeoff = true;
   p.sliding = false;
   p.takeoffAltitude = p.y;
@@ -2658,8 +2656,7 @@ function beginGroundDeparture(p, jump) {
 function takeoffAttitude(p, dt, powered) {
   if (!p.takeoff) return false;
   p.jumpAge = (p.jumpAge || 0) + dt;
-  const a = bodyFrame(p), clearance = p.y - groundHeight(p.x, p.z);
-  if (a.f[1] <= .35 && (clearance > 2 || p.vel[1] < -2 || powered)) {
+  if (powered || (!p.jumping && p.jumpAge >= .32)) {
     p.takeoff = false;
     p.jumping = false;
     return false;
@@ -2715,18 +2712,44 @@ function groundEdgeDeparture(p, x, z, vx, vz, len) {
   beginGroundDeparture(p, false);
 }
 
+// Sample only on jump input: a reachable safe far bank takes precedence over a drop.
+function shouldDiveJump(p, vx, vz) {
+  const speed = Math.hypot(vx, vz), g = gravityAt(p.y), jump = cfg.jumpSpeed;
+  if (speed < .15 || !Number.isFinite(g) || g <= .05) return false;
+  const duration = Math.min(3, 2 * jump / g + Math.sqrt(4 / g) + .25, 40 / speed);
+  const count = Math.max(16, Math.min(200, Math.ceil(duration * speed / .2)));
+  const start = p.y - 1, stride = speed * duration / count;
+  let previous = start, edge = false;
+  for (let i = 1; i <= count; i++) {
+    const t = duration * i / count, q = chartMove(p.x, p.z, vx * t, vz * t, p.y);
+    const h = groundHeight(...q), feet = start + jump * t - .5 * g * t * t;
+    if (previous - h > Math.max(.015, stride * Math.tan(cfg.slideSlope * Math.PI / 180))) edge = true;
+    previous = h;
+    const drop = start - h;
+    if (feet <= h || (i === count && feet <= start - .75)) {
+      return drop >= .75 && (edge || drop >= 2);
+    }
+  }
+  return false;
+}
+
 function groundStep(p, dt) {
   if (dt <= 0) return;
-  if (jumpQueued) {
-    jumpQueued = false;
-    beginGroundDeparture(p, true);
-    p.vel[1] = cfg.jumpSpeed;
-    p.speed = Math.hypot(...p.vel);
-    return;
-  }
   let a = clamp((keys.d || keys.arrowright ? 1 : 0) - (keys.a || keys.arrowleft ? 1 : 0) + steer[0] + yoke[0], -1, 1), b = clamp((keys.w || keys.arrowup ? 1 : 0) - (keys.s || keys.arrowdown ? 1 : 0) - steer[1] - yoke[1], -1, 1);
   let oldYaw = p.yaw, current = dot(p.vel, [ Math.sin(oldYaw), 0, Math.cos(oldYaw) ]), peak = Math.max(cfg.walkSpeed, cfg.runSpeed), mag = Math.abs(b), target = Math.sign(b) * (mag <= .5 ? cfg.walkSpeed * mag * 2 : mix(cfg.walkSpeed, peak, (mag - .5) * 2)), speed = approachGroundSpeed(current, target, dt, sprintEnabled);
   p.yaw = wrapAngle(p.yaw - a * dt * 1.8);
+
+  if (jumpQueued) {
+    jumpQueued = false;
+    const moving = Math.abs(b) > .05;
+    const launchSpeed = moving ? speed : 0;
+    const jx = Math.sin(p.yaw) * launchSpeed, jz = Math.cos(p.yaw) * launchSpeed;
+    const diveLaunch = b > .05 && launchSpeed > 0 && shouldDiveJump(p, jx, jz);
+    p.vel = [jx, cfg.jumpSpeed, jz];
+    p.speed = Math.hypot(...p.vel);
+    beginGroundDeparture(p, !diveLaunch);
+    return;
+  }
   let slope = cachedGroundSlope(p), steep = slope.angle > cfg.slideSlope * Math.PI / 180, sliding = steep;
   let vx = Math.sin(p.yaw) * speed, vz = Math.cos(p.yaw) * speed;
   // Check intended walking direction before downhill sliding can replace it.
@@ -2878,7 +2901,7 @@ function advanceAirForces(p, dt, turn, dive, powered, braking, holdPosture = fal
   if (!holdPosture) controlAttitude(p, dt, turn, dive, powered, braking);
   const upright = takeoffAttitude(p, dt, powered);
   if (powered) p.jumping = false;
-  return flightDynamics(p.vel, p.y, direction(p), p.bank, dt, powered, braking, p.jumping, bodyFrame(p), p.flightControl?.pitch || 0, upright ? 1 : 0);
+  return flightDynamics(p.vel, p.y, direction(p), p.bank, dt, powered, braking, p.jumping, bodyFrame(p), p.flightControl?.pitch || 0, upright ? (p.jumping ? 1 : clamp((bodyFrame(p).f[1] - .15) / .85, 0, 1)) : 0);
 }
 // Shared airborne integration. Both live flight and the forecast use the same
 // time step, exact body frame, gravity transport and swept terrain intersection.
@@ -3139,7 +3162,7 @@ function pilotSmooth(a, b, x) {
 function updatePilotPose(p, dt) {
   let a = pilotPose, t = 1 - Math.exp(-dt * 10), vel = p.vel || [ 0, 0, 0 ], signed = dot(vel, [ Math.sin(p.yaw), 0, Math.cos(p.yaw) ]), speed = Math.min(18, Math.abs(signed)), ground = p.grounded, enabled = cfg.pilotAnimation;
   let upright = ground ? 1 : p.takeoff ? pilotSmooth(.25, .94, bodyFrame(p).f[1]) : 0;
-  a.fold = mix(a.fold, enabled ? upright : 0, 1 - Math.exp(-dt * (ground ? 15 : 7)));
+  a.fold = mix(a.fold, enabled ? upright : 0, 1 - Math.exp(-dt * (ground ? 15 : p.takeoff && !p.jumping ? 20 : 7)));
   a.time = (a.time + dt) % 120;
   let running = pilotSmooth(1.9, 5.4, speed), moving = ground && !p.sliding ? pilotSmooth(.025, .42, speed) : 0;
   let yawRate = a.lastYaw === null || dt <= 0 ? 0 : clamp(wrapAngle(p.yaw - a.lastYaw) / dt, -2, 2);
@@ -5275,9 +5298,7 @@ function forecastFixedBody(p, powered, controls, mode) {
 function predictFlight(p, powered, braking = false, controls = flightControls(), mode = cfg.predictionMode) {
   let pose = {
     ...p,
-    vel: p.vel.slice(),
-    attitude: bodyFrame(p),
-    grounded: false
+    vel: p.vel.slice(), flightControl: p.flightControl ? {...p.flightControl} : null, attitude: bodyFrame(p), grounded: false
   }, points = [ world([ p.x, p.y, p.z ]) ], speeds = [ Math.hypot(...p.vel) ], times = [ 0 ], t = 0, distance = 0, horizon = cfg.predictionSeconds, collisionChecks = 0, turn = controls.turn, dive = controls.dive, holdPosture = forecastFixedBody(p, powered, controls, mode);
   for (let k = 0; k < 18e3 && t < horizon - 1e-7; k++) {
     let dt = Math.min(horizon - t, forecastStepSize(pose, powered, turn, dive, holdPosture, t));
@@ -5743,9 +5764,9 @@ function drawInstruments(p) {
   let kmh = p.speed * 3.6, mach = p.speed / soundSpeed(p.y), useMach = mach >= cfg.machSwitch, spdStep = tapeStep(kmh, 20), altStep = tapeStep(p.y, 100);
   tape(-1, kmh, spdStep, "SPD", v => v < 0 ? "" : useMach ? (v / 3.6 / soundSpeed(p.y)).toFixed(2) : fmt(v / 3.6), v => v < 0 ? "" : fmt(v), speedSecondary(p.speed, p.y), fmt(kmh) + " km/h");
   tape(1, p.y, altStep, "ALT", v => fmt(v * 3.280839895), v => formatDistance(v), fmt(p.y * 3.280839895) + " ft", formatDistance(p.y));
-  if (p.takeoff) txt("UPRIGHT · PITCH FORWARD TO GLIDE", cx, H * (mobile ? .65 : .735), "center", "#ffe16d");
+  if (p.takeoff) txt(p.jumping ? "JUMP · FEET FIRST" : "WINGSUIT LAUNCH", cx, H * (mobile ? .65 : .735), "center", "#ffe16d");
   let aero = p.aero;
-  if (aero && !orbitLock) {
+  if (aero && !orbitLock && !p.takeoff) {
     let env = flightAuthority(p, boostOn()), warning = p.stalled ? " · STALL" : aero.rho > 1e-8 && aero.lift < gravityAt(p.y) * .55 && p.speed < 45 ? " · LOW LIFT" : "";
     txt("AOA " + (aero.alpha * 180 / Math.PI).toFixed(1) + "° · L/D " + (Number.isFinite(aero.ld) ? aero.ld.toFixed(1) : "∞") + " · RESERVE " + env.available.toFixed(1) + "G" + warning, cx, H * (mobile ? .65 : .735), "center", warning ? "#ffe16d" : muted);
   }
@@ -6905,7 +6926,7 @@ function buildSettings() {
   select(ground, "Crash respawn", [ [ "summit", "Summit" ], [ "nearby", "Last safe ground" ] ], () => cfg.crashMode, v => cfg.crashMode = v);
   check(ground, "Random seed on restart", () => cfg.randomOnRestart, v => cfg.randomOnRestart = v);
   check(ground, "Floating touch joysticks", () => cfg.floatingSticks, v => cfg.floatingSticks = v);
-  small(ground, "Recoverable impacts stay at the collision location. Moderate steep slopes slide downhill; extreme landing slopes restart at the summit. Walking off a cliff still enters flight. Sea level is a walkable surface for this sandbox. Full movement input gradually accelerates to peak running speed. Half analog deflection targets walking pace. Shift / RUN toggles extra acceleration, not a higher speed cap. Turning sprint off does not reduce achieved speed. Space / Jump preserves horizontal velocity and starts upright. Pitch down to enter a glide, or allow sustained falling airflow to gradually rotate the suit head-first. Release Space / Jump before pressing again for boost. Sprint resets on takeoff or restart.");
+  small(ground, "Recoverable impacts stay at the collision location. Moderate steep slopes slide downhill; extreme landing slopes restart at the summit. Walking off a cliff still enters flight. Sea level is a walkable surface for this sandbox. Full movement input gradually accelerates to peak running speed. Half analog deflection targets walking pace. Shift / RUN toggles extra acceleration, not a higher speed cap. Turning sprint off does not reduce achieved speed. Space / Jump with no forward or backward input is vertical. Moving jumps remain upright on safe terrain; forward jumps into a dangerous drop immediately unfold the suit. Neutral airborne controls hold body orientation; gravity and aerodynamics still change the flight path. Release Space / Jump before pressing again for boost. Sprint resets on takeoff or restart.");
   let streaming = field("Terrain streaming");
   range(streaming, "Generation workers (0 = automatic)", 0, 6, 1, () => cfg.terrainWorkerCount, v => cfg.terrainWorkerCount = v, v => v === 0 ? "Auto" : v + " workers");
   small(streaming, "Terrain and tree meshes are generated on Web Workers when available. Root patches and nearby terrain are prioritized; completed geometry is uploaded in small batches. Automatic uses up to 4 workers on mobile and 6 on desktop, subject to available CPU cores.");
