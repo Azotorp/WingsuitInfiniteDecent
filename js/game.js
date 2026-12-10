@@ -1,7 +1,7 @@
 // Main game entry point: WebGL, spherical terrain streaming, flight, UI and input.
 import {
   defaults
-} from "./config.js";
+} from "./config.js?v=0.16.5-attitude2";
 
 import {
   clamp,
@@ -1974,7 +1974,11 @@ function controlAttitude(p,dt,turn,dive,powered=false,braking=false){
   // Neutral maintains deliberate pitch/bank; only extreme attitudes get recovery.
   const pitchRecovery=Math.sign(alpha)*Math.max(0,Math.abs(alpha)-65*Math.PI/180)*neutralPitch*assist*2;
   const bank=Math.hypot(a.f[0],a.f[2])>.08?Math.atan2(-a.r[1],a.u[1]):0;
-  const bankRecovery=-Math.sign(bank)*Math.max(0,Math.abs(bank)-100*Math.PI/180)*neutralRoll*Math.max(0,2*assist-1)*2.5;
+  // Hysteresis: recover an accidental inversion to a useful attitude, not just to 100 degrees.
+  if(Math.abs(turn)>.12||assist<=.5||!air)c.recoverRoll=false;
+  else if(Math.abs(bank)>100*Math.PI/180)c.recoverRoll=true;
+  else if(Math.abs(bank)<25*Math.PI/180)c.recoverRoll=false;
+  const bankRecovery=c.recoverRoll?-Math.sign(bank)*Math.max(0,Math.abs(bank)-15*Math.PI/180)*neutralRoll*Math.max(0,2*assist-1)*1.5:0;
   // Positive roll tips lift right, matching D/right input.
   const pitchTorque=effort*(2.4*c.pitch+pitchRecovery)+act*2.3*c.pitch;
   const rollTorque=effort*(3*c.roll+bankRecovery)+act*2.7*c.roll;
