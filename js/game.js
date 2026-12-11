@@ -1,7 +1,7 @@
 // Main game entry point: WebGL, spherical terrain streaming, flight, UI and input.
 import {
   defaults
-} from "./config.js?v=0.16.5-attitude2";
+} from "./config.js?v=0.18.1-touch1";
 
 import {
   clamp,
