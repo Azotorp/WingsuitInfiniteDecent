@@ -161,5 +161,9 @@ export const defaults = {
   "gridCellScales": [ false, false, false, true, true, false, false, false ],
   "gridCellPixels": 4.5,
   "gridCellOpacity": .8,
-  "gridPaintPixels": 2
+  "gridPaintPixels": 2,
+  "showFps": true,
+  "autoResolution": true,
+  "targetFps": 60,
+  "renderScale": 1
 };

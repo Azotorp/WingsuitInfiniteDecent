@@ -66,6 +66,8 @@ const numberLimits = {
   gridCellPixels: [ 1, 16 ],
   gridCellOpacity: [ 0, 1 ],
   gridPaintPixels: [ .5, 8 ],
+  targetFps: [ 30, 240 ],
+  renderScale: [ .4, 1 ],
   flightModelVersion: [ 1, 1 ],
   airDensity0: [ 0, 5 ],
   airScaleHeight: [ 1e3, 4e4 ],
@@ -4909,7 +4911,10 @@ function buildGrid(i, p, g = gridBuffers[i], groundOnly = false, requested = gri
     }
     function arc(x, y, z, a, b, axis, pr) {
       if (b <= a) return;
-      let n = Math.max(1, Math.min(48, Math.ceil((b - a) * angular / .05)));
+      // Keep chords short enough (about 0.11°) to hug the planet's curve, so
+      // long lines sit on the same shell as the cell frames instead of
+      // cutting hundreds of metres beneath it.
+      let n = Math.max(1, Math.min(256, Math.ceil((b - a) * angular / .002)));
       for (let j = 0; j < n; j++) {
         let q = mix(a, b, j / n), w = mix(a, b, (j + 1) / n);
         emit(axis === 0 ? point(q, y, z) : point(x, y, q), axis === 0 ? point(w, y, z) : point(x, y, w), pr);
@@ -5169,7 +5174,7 @@ function buildCellFrame(i, p) {
   };
   // Subdivide long arcs so big cells hug the planet's curvature.
   const arc = (y, fixed, alongX) => {
-    const lo = alongX ? b.x0 : b.z0, hi = alongX ? b.x1 : b.z1, n = Math.max(1, Math.min(256, Math.ceil((hi - lo) / R / .004)));
+    const lo = alongX ? b.x0 : b.z0, hi = alongX ? b.x1 : b.z1, n = Math.max(1, Math.min(256, Math.ceil((hi - lo) / R / .002)));
     for (let k = 0; k < n; k++) {
       const s0 = mix(lo, hi, k / n), s1 = mix(lo, hi, (k + 1) / n);
       emit(alongX ? P(s0, y, fixed) : P(fixed, y, s0), alongX ? P(s1, y, fixed) : P(fixed, y, s1));
@@ -5927,8 +5932,10 @@ function drawInstruments(p) {
   c.fillStyle = color;
   c.font = "600 " + font + "px system-ui";
   c.textBaseline = "middle";
-  c.shadowColor = "#000";
-  c.shadowBlur = 3 * scale;
+  c.shadowColor = "#000c";
+  // A 1 px offset shadow reads the same as a blur and costs far less on wide screens.
+  c.shadowBlur = 0;
+  c.shadowOffsetX = c.shadowOffsetY = Math.max(1, scale);
   function line(x, y, X, Y, col = color) {
     c.strokeStyle = col;
     c.beginPath();
@@ -6016,10 +6023,45 @@ function drawInstruments(p) {
     if (hit) txt("Impact " + formatDistance(prediction.hitAltitude) + "  ·  " + fmt(prediction.speeds.at(-1) * 3.6) + " km/h", cx, H * (mobile ? .81 : .87), "center", "#eeeeee");
   }
   c.shadowBlur = 0;
+  c.shadowOffsetX = c.shadowOffsetY = 0;
+}
+
+// Render resolution. The canvas keeps its on-screen size and the browser
+// scales the image up, so the HUD stays sharp. With automatic resolution the
+// scale drops when the GPU cannot hold the target frame rate and creeps back
+// up when it can; it never goes above the chosen maximum.
+let resolutionScale = 1, resolutionChanged = 0;
+function renderScaleNow() {
+  return cfg.autoResolution ? Math.min(cfg.renderScale, resolutionScale) : cfg.renderScale;
+}
+function adaptResolution(fps, cpu) {
+  if (!cfg.autoResolution || !active || settingsOpen) return;
+  const target = cfg.targetFps, budget = 1e3 / target, now = performance.now();
+  // Only blame the GPU: when JavaScript alone eats most of the frame budget,
+  // fewer pixels would not help.
+  if (fps < target * .92 && cpu < budget * .75 && resolutionScale > .5) {
+    resolutionScale = Math.max(.5, resolutionScale * (fps < target * .7 ? .82 : .92));
+    resolutionChanged = now;
+  } else if (fps >= target * .97 && resolutionScale < 1 && now - resolutionChanged > 4e3) {
+    resolutionScale = Math.min(1, resolutionScale + .05);
+    resolutionChanged = now;
+  }
+}
+let fpsCounter = null;
+function showFrameRate(fps, cpu) {
+  if (!fpsCounter) {
+    fpsCounter = document.createElement("div");
+    fpsCounter.className = "fpsCounter";
+    fpsCounter.setAttribute("aria-hidden", "true");
+    const brand = document.querySelector("#hud .brand");
+    if (brand) brand.after(fpsCounter); else $("hud").appendChild(fpsCounter);
+  }
+  fpsCounter.hidden = !cfg.showFps || !active;
+  if (!fpsCounter.hidden) fpsCounter.textContent = Math.round(fps) + " FPS · " + cpu.toFixed(1) + " ms CPU · " + Math.round(renderScaleNow() * Math.min(devicePixelRatio || 1, mobile ? 1.5 : 2) * 100) + "% res";
 }
 
 function render(dt = 0) {
-  let p = player, ratio = Math.min(devicePixelRatio || 1, mobile ? 1.5 : 2), w = Math.max(1, Math.round(canvas.clientWidth * ratio)), h = Math.max(1, Math.round(canvas.clientHeight * ratio));
+  let p = player, ratio = Math.min(devicePixelRatio || 1, mobile ? 1.5 : 2) * renderScaleNow(), w = Math.max(1, Math.round(canvas.clientWidth * ratio)), h = Math.max(1, Math.round(canvas.clientHeight * ratio));
   if (canvas.width !== w || canvas.height !== h) {
     canvas.width = w;
     canvas.height = h;
@@ -6151,6 +6193,9 @@ function frame(t) {
   perfCPU += performance.now() - start;
   if(!player){perfFrames=0;perfCPU=0;perfLast=t;requestAnimationFrame(frame);return;}if(!perfLast)perfLast=t;
   if (t - perfLast >= 1e3) {
+    const measuredFps = perfFrames * 1e3 / (t - perfLast), measuredCpu = perfCPU / Math.max(1, perfFrames);
+    adaptResolution(measuredFps, measuredCpu);
+    showFrameRate(measuredFps, measuredCpu);
     $("perfStatus").textContent = (perfFrames * 1e3 / (t - perfLast)).toFixed(0) + " FPS · CPU " + (perfCPU / perfFrames).toFixed(1) + " ms · mesh queue " + queue.length + " · " + (terrainWorkers.length ? terrainWorkers.length + " workers" : "sync") + " · " + Math.round(terrainDrawTriangles / 1e3) + "k tris · " + terrainDrawTrees + " trees" + " / " + (gridInstancing ? "GPU instanced" : "GPU ribbons") + " · LOD " + cfg.terrainPixelTarget.toFixed(1) + " px target · " + terrainDrawPatches + " patches · LOD budget " + leaves.length + "/" + terrainBudget().cap + " · " + Math.round(terrainEstimatedBytes / 1048576) + " MiB est" + (terrainBudgetLimited ? " (memory limited)" : "") + " · " + Math.round(Array.from(chunks.values()).reduce((sum, m) => sum + (m.geometryBytes || 0), 0) / 1048576) + " MiB mesh buffers · " + terrainCompleted.length + " upload pending" + (cfg.prediction && launched && !player.grounded && !crashed ? " · forecast " + (pathRefreshCount * 1e3 / (t - perfLast)).toFixed(0) + " Hz / " + pathComputeMs.toFixed(1) + " ms" : "");
     pathRefreshCount = 0;
     perfLast = t;
@@ -6779,6 +6824,18 @@ function buildSettings() {
     gravityRefresh();
   };
   let geo = field("Procedural geology");
+  let perfField = field("Performance & resolution");
+  check(perfField, "Show FPS counter", () => cfg.showFps, v => {
+    cfg.showFps = v;
+    if (fpsCounter) fpsCounter.hidden = !v;
+  });
+  check(perfField, "Automatic resolution", () => cfg.autoResolution, v => {
+    cfg.autoResolution = v;
+    resolutionScale = 1;
+  });
+  select(perfField, "Target frame rate", [ 30, 45, 60, 75, 90, 120, 144, 165, 240 ].map(v => [ String(v), v + " FPS" ]), () => String(cfg.targetFps), v => cfg.targetFps = Number(v));
+  range(perfField, "Maximum render resolution", .4, 1, .05, () => cfg.renderScale, v => cfg.renderScale = v, v => Math.round(v * 100) + "%");
+  small(perfField, "Automatic resolution lowers the 3D image resolution (never the HUD) when your graphics card can't hold the target frame rate, and raises it again when it can. Don't set the target above your monitor's refresh rate. The FPS counter shows frame rate, JavaScript time per frame and current resolution.");
   let renderQuality = field("Terrain rendering & subdivision");
   range(geo, "Finest physical terrain sample spacing", .25, 16, .25, () => cfg.terrainSampleMin, v => cfg.terrainSampleMin = v, v => formatDistance(v));
   small(geo, "Default 1 m nominal vertex spacing. Seeded spherical Perlin remains continuous across patches. Fine noise bands below the sampling resolution are filtered in both the terrain mesh and collision heightfield. Smaller surface details belong in materials. Changing this regenerates the planet.");
@@ -6851,6 +6908,29 @@ function buildSettings() {
     small(global, "The scale that matters most right now draws at maximum opacity; larger scales step down toward minimum.");
     range(global, "Fade a scale once it passes faster than", 1, 30, .5, () => cfg.gridFadeSpeed, v => cfg.gridFadeSpeed = v, v => v + " cells/s · 10 m grid halves at " + fmt(v * 36) + " km/h");
     small(global, "Lower values clear fine lines sooner as you speed up.");
+    const colours = document.createElement("div");
+    colours.className = "grid-smart-colours";
+    colours.style.cssText = "display:flex;flex-wrap:wrap;gap:6px 12px;margin:8px 0";
+    for (let i = 0; i < gridSizes.length; i++) {
+      const item = document.createElement("label"), input = document.createElement("input");
+      item.style.cssText = "display:flex;align-items:center;gap:5px;margin:0";
+      input.type = "color";
+      input.value = cfg.gridHex[i];
+      input.setAttribute("aria-label", formatDistance(gridSizes[i]) + " grid colour");
+      input.oninput = () => {
+        const v = parseGridHex(input.value);
+        if (v) cfg.gridHex[i] = v;
+      };
+      item.append(input, formatDistance(gridSizes[i]));
+      colours.appendChild(item);
+    }
+    const coloursLabel = document.createElement("label");
+    coloursLabel.textContent = "Grid colours";
+    global.append(coloursLabel, colours);
+    buttons(global, [ [ 0, "Restore default colours" ] ], () => {
+      cfg.gridHex = defaults.gridHex.slice();
+      buildSettings();
+    });
     range(global, "Scales shown at once", 1, 4, 1, () => cfg.gridVisibleScales, v => cfg.gridVisibleScales = v, v => v + (v === 1 ? " scale" : " scales"));
     select(global, "Grid detail", [ [ "low", "Low · fastest" ], [ "balanced", "Balanced" ], [ "high", "High · reaches farther" ] ], () => cfg.gridDetail, v => {
       cfg.gridDetail = v;
@@ -6864,7 +6944,7 @@ function buildSettings() {
       resetGridBuffers();
       buildSettings();
     });
-    small(global, "Colours and per-scale tuning are in the Advanced and Manual modes.");
+    small(global, "Per-scale tuning is in the Advanced and Manual modes.");
   } else {
     small(global, "Individual label checkboxes remain saved even when master labels are off. Relative sublabels show the signed height of each grid marker relative to the original summit spawn.");
     range(global, "Master opacity", 0, 1, .01, () => cfg.master, v => cfg.master = v, v => Math.round(v * 100) + "%");
