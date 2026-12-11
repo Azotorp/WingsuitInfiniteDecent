@@ -1,7 +1,7 @@
 // Main game entry point: WebGL, spherical terrain streaming, flight, UI and input.
 import {
   defaults
-} from "./config.js?v=0.19.1-impact1";
+} from "./config.js?v=0.20.0-atmosphere1";
 
 import {
   clamp,
@@ -66,8 +66,8 @@ const numberLimits = {
   ribbonWidth: [ .2, 8 ],
   erosion: [ 0, 3 ],
   flightModelVersion: [ 1, 1 ],
-  airDensity0: [ 0, 5 ],
-  airScaleHeight: [ 1e3, 4e4 ],
+  seaLevelPressure: [ 0, 1072 ],
+  atmosphereTop: [ 1e3, 1e8 ],
   brakeDrag: [ 0, 3 ],
   flightInputTime: [ .03, .5 ],
   bankLimit: [ 20, 90 ],
@@ -224,8 +224,10 @@ function normalizeSettings(saved, strict = false) {
     } else invalid(k);
   }
   if (strict && !known) throw Error("No recognized Infinite Descent settings");
+  // Old saves stored sea-level density in kg/m³; carry it over as atmospheres.
+  if (typeof saved.airDensity0 === "number" && saved.seaLevelPressure === undefined) result.seaLevelPressure = clamp(saved.airDensity0 / 1.225, 0, 1072);
   if (saved.flightModelVersion !== 1) {
-    for (const k of [ "pilotMass", "wingArea", "terminalMode", "airDensity0", "airScaleHeight", "brakeDrag", "flightInputTime", "bankMode", "bankLimit", "turnCoordination", "brakeMode", "brakeStrength", "brakeThrottle", "boost", "throttle" ]) result[k] = defaults[k];
+    for (const k of [ "pilotMass", "wingArea", "terminalMode", "seaLevelPressure", "atmosphereTop", "atmosphereTopAuto", "brakeDrag", "flightInputTime", "bankMode", "bankLimit", "turnCoordination", "brakeMode", "brakeStrength", "brakeThrottle", "boost", "throttle" ]) result[k] = defaults[k];
   }
   result.flightModelVersion = 1;
   // Revision 2 brings the prediction back as the AR ribbon; switch it on once.
@@ -2815,8 +2817,73 @@ function predictOrbit(o) {
 }
 // One aerodynamic model for deployed and folded wings; no direct velocity steering.
 
+// Real atmosphere: the 1976 US Standard Atmosphere layers (temperature lapse rates and
+// hydrostatic pressure), isothermal above 86 km. Sea-level pressure is set in atmospheres
+// and scales every altitude (same temperature profile, so the same scale height); the
+// profile is stretched vertically so Earth's edge of space (100 km) lands at the chosen
+// altitude, which by default follows the planet's surface gravity (scale height ∝ 1/g).
+// Density comes from pressure and temperature, with a real-gas correction for air
+// compressed past ~100 bar. Constant mode uses the sea-level value everywhere.
+const STD_ATM = [ // base geopotential km, base K, lapse K/km, base pressure ratio
+  [ 0, 288.15, -6.5, 1 ], [ 11, 216.65, 0, .22336 ], [ 20, 216.65, 1, .054033 ], [ 32, 228.65, 2.8, .0085666 ],
+  [ 47, 270.65, 0, .0010945 ], [ 51, 270.65, -2.8, 6.6063e-4 ], [ 71, 214.65, -2, 3.9046e-5 ], [ 84.852, 186.946, 0, 3.6850e-6 ] ];
+const ATM_GMR = 34.1632, EARTH_SPACE = 1e5, CHALLENGER_DEEP_ATM = 1072, SEA_LEVEL_PA = 101325, AIR_R = 287.053;
+let atmT = 288.15;
+
+function stdPressureRatio(zKm) {
+  // Geometric to geopotential altitude, then the layer formula. Sets atmT as a side output.
+  const h = zKm * 6356.766 / (6356.766 + zKm);
+  let i = STD_ATM.length - 1;
+  while (i > 0 && h < STD_ATM[i][0]) i--;
+  const [ hb, Tb, L, pb ] = STD_ATM[i], dh = h - hb;
+  if (L === 0) {
+    atmT = Tb;
+    return pb * Math.exp(-ATM_GMR * dh / Tb);
+  }
+  atmT = Tb + L * dh;
+  return pb * Math.pow(Tb / atmT, ATM_GMR / L);
+}
+
+function roundDistance(m) {
+  // Three significant figures: 99.9 km, 264 km, 1,000 km, 850 m.
+  const km = Math.abs(m) >= 1e3, v = Number((km ? m / 1e3 : m).toPrecision(3));
+  return v.toLocaleString("en-CA") + (km ? " km" : " m");
+}
+
+function seaLevelAtm() {
+  return clamp(cfg.seaLevelPressure, 0, CHALLENGER_DEEP_ATM);
+}
+
+function atmosphereTopAuto() {
+  const g = gravityAt(0);
+  return clamp(g > 1e-9 ? EARTH_SPACE * STANDARD_G / g : 1e8, 1e3, 1e8);
+}
+
+function atmosphereTop() {
+  return cfg.atmosphereTopAuto ? atmosphereTopAuto() : clamp(cfg.atmosphereTop, 1e3, 1e8);
+}
+
+function airCompressibility(pa) {
+  // Air (mostly N2) near 15 °C is ideal to ~100 bar, then stiffens: Z ≈ 1.7 at 1,000 bar.
+  const bar = pa / 1e5;
+  return bar <= 100 ? 1 : 1 + 79e-5 * (bar - 100);
+}
+
+// Pressure (Pa) at altitude y; also leaves the temperature in atmT.
+function airPressure(y) {
+  atmT = 288.15;
+  if (cfg.terminalMode === "vacuum") return 0;
+  const p0 = seaLevelAtm() * SEA_LEVEL_PA;
+  if (p0 <= 0 || cfg.terminalMode !== "atmospheric") return p0;
+  const z = Math.max(-2e4, y * EARTH_SPACE / atmosphereTop());
+  if (z >= EARTH_SPACE) return 0;
+  const fade = z > 95e3 ? 1 - smooth((z - 95e3) / 5e3) : 1;
+  return p0 * stdPressureRatio(z / 1e3) * fade;
+}
+
 function airDensity(y) {
-  return cfg.terminalMode === "vacuum" ? 0 : cfg.airDensity0 * (cfg.terminalMode === "atmospheric" ? Math.exp(-Math.max(0, y) / cfg.airScaleHeight) : 1);
+  const p = airPressure(y);
+  return p > 0 ? p / (AIR_R * atmT * airCompressibility(p)) : 0;
 }
 
 function applyDrag(v, k, dt) {
@@ -2874,8 +2941,12 @@ function boosterAcceleration(f, powered) {
   return powered ? mul(norm(f), cfg.boost * cfg.throttle) : [ 0, 0, 0 ];
 }
 
+// Average density of the pilot with suit and gear (kg/m³), for buoyancy in dense air.
+const PILOT_DENSITY = 1010;
+
 function flightDynamics(velocity, y, f, bank, dt, powered, braking, jumping = false, attitude = null, posture = 0, fold = 0) {
-  const thrust = boosterAcceleration(f, powered), g = gravityAt(y), vac = cfg.terminalMode === "vacuum", external = add(thrust, [ 0, -g, 0 ]);
+  // Buoyancy: displaced air carries part of the weight (0.1% at 1 atm, about 70% at 1,000 atm).
+  const thrust = boosterAcceleration(f, powered), g = gravityAt(y) * (1 - airDensity(y) / PILOT_DENSITY), vac = cfg.terminalMode === "vacuum", external = add(thrust, [ 0, -g, 0 ]);
   let v = vac ? velocity.slice() : add(velocity, mul(external, dt * .5)), info = aeroInfo(v, y, f, bank, braking, attitude, posture, fold);
   const before = v.slice();
   // Quadratic drag dissipates speed; lift rotates velocity without adding energy.
@@ -4697,13 +4768,13 @@ const atmosphereNames = [ "atmosphereRadial", "atmosphereRadius", "atmosphereAlt
 const atmosphereSkyLoc = Object.fromEntries(atmosphereNames.map(k => [ k, gl.getUniformLocation(skyProg, k) ])), atmosphereTerrainLoc = Object.fromEntries(atmosphereNames.map(k => [ k, gl.getUniformLocation(prog, k) ]));
 
 function atmosphereFrame(we, B) {
-  const R = radius(), H = Math.max(1, cfg.airScaleHeight), alt = Math.max(0, Math.hypot(...we) - R), staticMode = cfg.terminalMode === "static";
+  const R = radius(), H = Math.max(1, 8500 * atmosphereTop() / EARTH_SPACE), alt = Math.max(0, Math.hypot(...we) - R), staticMode = cfg.terminalMode === "static";
   return {
     radial: local(norm(we), B),
     radius: R / H,
     altitude: alt / H,
     height: staticMode ? Math.min(16, Math.max(1, R / H)) : 16,
-    density: cfg.terminalMode === "vacuum" ? 0 : cfg.airDensity0 / 1.225,
+    density: cfg.terminalMode === "vacuum" ? 0 : Math.min(100, airDensity(0) / 1.225),
     mode: staticMode ? 1 : 0,
     strength: cfg.atmosphereScattering,
     H: H
@@ -5291,7 +5362,7 @@ function refreshPrediction(p) {
     return;
   }
   if (tapeRunStart === null || p.distance < tapeRunStart) tapeRunStart = p.distance;
-  let now = performance.now(), powered = boostOn(), braking = brakeOn(), controls = flightControls(), posture = forecastFixedBody(p, powered, controls, cfg.predictionMode), frame = bodyFrame(p), key = [ cfg.predictionMode, ...[ ...frame.f, ...frame.r ].map(v => Math.round(v * 100)), ...p.vel.map(v => Math.round(v * 2)), Math.round((p.flightControl?.pitchRate||0)*100),Math.round((p.flightControl?.rollRate||0)*100),Math.round((p.flightControl?.yawRate||0)*100),Math.round((p.rangeTrim||0)*10),Math.round(controls.turn*50), Math.round(controls.dive * 50), !!orbitLock, orbitLock?.alt, powered, braking, cfg.brakeStrength, cfg.brakeThrottle, cfg.predictionSeconds, cfg.terminalMode, gravityConfigKey(), cfg.airDensity0, cfg.airScaleHeight, cfg.boost, cfg.throttle, cfg.pilotMass, cfg.wingArea, cfg.pilotScale, cfg.flightInputTime, cfg.bankMode, cfg.bankLimit, cfg.turnCoordination, cfg.brakeMode, cfg.brakeDrag, !!p.takeoff ].join(",");
+  let now = performance.now(), powered = boostOn(), braking = brakeOn(), controls = flightControls(), posture = forecastFixedBody(p, powered, controls, cfg.predictionMode), frame = bodyFrame(p), key = [ cfg.predictionMode, ...[ ...frame.f, ...frame.r ].map(v => Math.round(v * 100)), ...p.vel.map(v => Math.round(v * 2)), Math.round((p.flightControl?.pitchRate||0)*100),Math.round((p.flightControl?.rollRate||0)*100),Math.round((p.flightControl?.yawRate||0)*100),Math.round((p.rangeTrim||0)*10),Math.round(controls.turn*50), Math.round(controls.dive * 50), !!orbitLock, orbitLock?.alt, powered, braking, cfg.brakeStrength, cfg.brakeThrottle, cfg.predictionSeconds, cfg.terminalMode, gravityConfigKey(), cfg.seaLevelPressure, atmosphereTop(), cfg.boost, cfg.throttle, cfg.pilotMass, cfg.wingArea, cfg.pilotScale, cfg.flightInputTime, cfg.bankMode, cfg.bankLimit, cfg.turnCoordination, cfg.brakeMode, cfg.brakeDrag, !!p.takeoff ].join(",");
   let inputEdge = !prediction.controls || prediction.posture !== posture || powered !== prediction.powered || braking !== prediction.braking || controls.dive !== prediction.controls.dive && (controls.dive === 0 || Math.abs(controls.dive) === 1 || prediction.controls.dive === 0) || controls.turn !== prediction.controls.turn && (controls.turn === 0 || Math.abs(controls.turn) === 1 || prediction.controls.turn === 0);
   let changed = key !== pathKey, interval = Math.max(changed ? mobile ? 25 : 16 : mobile ? 60 : 33, pathComputeMs * (mobile ? 2.5 : 1.6));
   if (!inputEdge && now - pathStamp < interval) return;
@@ -5796,8 +5867,9 @@ function placeImpactTags(p, origin, top, above, eye, rot, proj) {
 const instrumentCanvas = $("instruments"), instrumentCtx = instrumentCanvas.getContext("2d");
 
 function soundSpeed(alt) {
-  let h = Math.max(0, alt), T = h < 11e3 ? 288.15 - .0065 * h : h < 2e4 ? 216.65 : h < 32e3 ? 216.65 + .001 * (h - 2e4) : h < 47e3 ? 228.65 + .0028 * (h - 32e3) : h < 51e3 ? 270.65 : h < 71e3 ? 270.65 - .0028 * (h - 51e3) : h < 85e3 ? 214.65 - .002 * (h - 71e3) : 186.65;
-  return cfg.terminalMode === "vacuum" ? 340.294 : Math.sqrt(1.4 * 287.05 * T);
+  if (cfg.terminalMode === "vacuum") return 340.294;
+  airPressure(alt);
+  return Math.sqrt(1.4 * AIR_R * atmT);
 }
 
 function topSpeedValues(speed, alt) {
@@ -6497,6 +6569,56 @@ function buildSettings() {
       refresh: refresh
     };
   }
+  // A slider on a custom (non-linear) scale with labelled reference markers beneath it.
+  // m: { get, set, toPos(value) → 0..1, toValue(pos), format(value), markers() → [{ value, label, main }] }
+  function mappedRange(parent, title, m) {
+    let l = document.createElement("label"), o = document.createElement("output"), i = document.createElement("input"), marks = document.createElement("div");
+    l.textContent = title;
+    l.appendChild(o);
+    i.type = "range";
+    i.min = 0;
+    i.max = 1e3;
+    i.step = 1;
+    marks.className = "sliderMarks";
+    parent.append(l, i, marks);
+    function refresh() {
+      i.value = Math.round(clamp(m.toPos(m.get()), 0, 1) * 1e3);
+      o.textContent = m.format(m.get());
+      marks.innerHTML = "";
+      let last = -1, lastLow = false, anyLow = false;
+      for (const k of m.markers().sort((a, b) => m.toPos(a.value) - m.toPos(b.value))) {
+        const at = clamp(m.toPos(k.value), 0, 1), e = document.createElement("span"), low = !lastLow && at - last < .26;
+        e.textContent = k.label;
+        // Labels that would crowd their neighbour drop to a second row.
+        e.className = (k.main ? "main " : "") + (low ? "low " : "") + (at < .1 ? "start" : at > .9 ? "end" : "");
+        last = at;
+        lastLow = low;
+        anyLow ||= low;
+        e.style.left = (at * 100).toFixed(2) + "%";
+        e.title = m.format(k.value);
+        e.onclick = () => {
+          if (i.disabled) return;
+          m.set(k.value);
+          refresh();
+        };
+        marks.appendChild(e);
+      }
+      marks.classList.toggle("tworow", anyLow);
+    }
+    i.oninput = () => {
+      m.set(m.toValue(Number(i.value) / 1e3));
+      o.textContent = m.format(m.get());
+    };
+    refresh();
+    return {
+      i: i,
+      refresh: refresh,
+      disable: v => {
+        i.disabled = v;
+        marks.classList.toggle("disabled", v);
+      }
+    };
+  }
   function check(parent, title, get, set) {
     let l = document.createElement("label"), i = document.createElement("input");
     i.type = "checkbox";
@@ -6928,19 +7050,81 @@ function buildSettings() {
     if (gridSizes[i] / radius() > Math.PI / 2) small(f, "Larger than this planet, so it is not drawn.");
   }
   let phy = field("Atmosphere");
-  select(phy, "Atmosphere model", [ [ "vacuum", "Vacuum · no aerodynamic forces" ], [ "static", "Constant density" ], [ "atmospheric", "Altitude-dependent density" ] ], () => cfg.terminalMode, v => cfg.terminalMode = v);
-  range(phy, "Sea-level air density", 0, 5, .025, () => cfg.airDensity0, v => cfg.airDensity0 = v, v => v.toFixed(3) + " kg/m³");
-  range(phy, "Atmosphere scale height", 1e3, 4e4, 100, () => cfg.airScaleHeight, v => cfg.airScaleHeight = v, v => formatDistance(v));
+  select(phy, "Atmosphere model", [ [ "atmospheric", "Real layered atmosphere (thins with altitude)" ], [ "static", "Constant density at every altitude" ], [ "vacuum", "Vacuum · no aerodynamic forces" ] ], () => cfg.terminalMode, v => {
+    cfg.terminalMode = v;
+    refreshAtmosphere();
+  });
+  // Sea-level pressure: 0 → 1 atm eases in (0.99, 0.98 … then faster toward 0); above 1 atm,
+  // whole atmospheres on a log scale up to the pressure at the bottom of Challenger Deep.
+  const ATM_SPLIT = .4, ATM_EASE = 1.4;
+  const atmText = v => v <= 0 ? "0 atm · vacuum" : v >= 1 ? Math.round(v).toLocaleString("en-CA") + " atm" : (v >= .1 ? v.toFixed(2) : v >= .01 ? v.toFixed(3) : v.toFixed(4)) + " atm";
+  const pressureSlider = mappedRange(phy, "Sea-level air pressure", {
+    get: () => cfg.seaLevelPressure,
+    set: v => {
+      cfg.seaLevelPressure = clamp(v, 0, CHALLENGER_DEEP_ATM);
+      refreshAtmosphere(true);
+    },
+    toPos: v => v <= 0 ? 0 : v < 1 ? (1 - Math.pow(1 - v, 1 / ATM_EASE)) * ATM_SPLIT : ATM_SPLIT + (1 - ATM_SPLIT) * Math.log(v) / Math.log(CHALLENGER_DEEP_ATM),
+    toValue: x => {
+      if (x <= 0) return 0;
+      if (x >= ATM_SPLIT) return x >= 1 ? CHALLENGER_DEEP_ATM : Math.max(1, Math.round(Math.pow(CHALLENGER_DEEP_ATM, (x - ATM_SPLIT) / (1 - ATM_SPLIT))));
+      const v = 1 - Math.pow(1 - x / ATM_SPLIT, ATM_EASE), d = v >= .1 ? 100 : v >= .01 ? 1e3 : 1e4;
+      return Math.max(1e-4, Math.round(v * d) / d);
+    },
+    format: atmText,
+    markers: () => [ { value: 0, label: "Vacuum" }, { value: 1, label: "Earth · default", main: true }, { value: 92, label: "Venus" }, { value: CHALLENGER_DEEP_ATM, label: "Challenger Deep" } ]
+  });
+  // Edge of space: where the air runs out. Auto follows surface gravity (Earth: 100 km).
+  const edgeSlider = mappedRange(phy, "Edge of space (air ends)", {
+    get: atmosphereTop,
+    set: v => {
+      cfg.atmosphereTop = clamp(v, 1e3, 1e8);
+      cfg.atmosphereTopAuto = Math.abs(Math.log(cfg.atmosphereTop / atmosphereTopAuto())) < .004;
+      refreshAtmosphere(true);
+    },
+    toPos: v => Math.log10(clamp(v, 1e3, 1e8) / 1e3) / 5,
+    toValue: x => Number((1e3 * Math.pow(10, 5 * x)).toPrecision(x < .4 ? 2 : 3)),
+    format: v => roundDistance(v) + (cfg.atmosphereTopAuto ? " · matches planet gravity" : ""),
+    markers: () => {
+      const auto = atmosphereTopAuto(), list = [ { value: auto, label: "Real for this planet", main: true } ];
+      if (Math.abs(Math.log10(auto / EARTH_SPACE)) > .15) list.push({ value: EARTH_SPACE, label: "Earth" });
+      return list;
+    }
+  });
+  const atmHint = text(phy, "", "atmosphereHint");
+  buttons(phy, [ [ "earth", "Earth default (1 atm, real edge)" ], [ "auto", "Match planet gravity" ] ], v => {
+    if (v === "earth") {
+      cfg.seaLevelPressure = 1;
+      cfg.terminalMode = "atmospheric";
+    }
+    cfg.atmosphereTopAuto = true;
+    cfg.atmosphereTop = atmosphereTopAuto();
+    buildSettings();
+  });
+  function refreshAtmosphere(quiet = false) {
+    const mode = cfg.terminalMode;
+    pressureSlider.disable(mode === "vacuum");
+    edgeSlider.disable(mode !== "atmospheric");
+    if (!quiet) pressureSlider.refresh();
+    edgeSlider.refresh();
+    const rho0 = airDensity(0), top = atmosphereTop(), kg = r => r >= 10 ? Math.round(r).toLocaleString("en-CA") : r.toPrecision(3);
+    atmHint.textContent = mode === "vacuum" || rho0 <= 0 ? "No air anywhere: you fall ballistically and keep your momentum; only the rocket changes your path." : mode === "static" ? "Air density " + kg(rho0) + " kg/m³ at every altitude (water is 1,000)." : "Air density " + kg(rho0) + " kg/m³ at sea level (water is 1,000) · " + kg(airDensity(top * .1)) + " at " + roundDistance(top * .1) + " · " + kg(airDensity(top * .5)) + " at " + roundDistance(top * .5) + " · none above " + roundDistance(top) + ".";
+    pathStamp = -Infinity;
+  }
+  refreshAtmosphere();
+  // Gravity and planet changes elsewhere in settings move the real edge of space.
+  body.oninput = e => {
+    if (!phy.contains(e.target)) refreshAtmosphere();
+  };
   range(phy, "Light scattering intensity", 0, 3, .05, () => cfg.atmosphereScattering, v => cfg.atmosphereScattering = v, v => v.toFixed(2) + "×");
   check(phy, "Stars in dark sky", () => cfg.spaceStars, v => cfg.spaceStars = v);
-  small(phy, "Spherical optical paths link sky and terrain haze to the configured density. Exponential air is rendered to 16 scale heights; the constant-density sandbox uses a finite visual shell. The sun and starfield remain visible in vacuum.");
-  small(phy, "Terminal speed is an outcome of forces, not a configured target. The exponential atmosphere is a game approximation.");
+  small(phy, "The real model uses the 1976 US Standard Atmosphere layers. Pressure at every altitude scales with the sea-level pressure (thicker at sea level means thicker all the way up), and the layers stretch so the air ends at the edge of space, which by default follows the planet’s gravity (weaker gravity, taller atmosphere). Past about 100 atm real air packs less densely than the ideal-gas law predicts, so it is corrected toward real compressed air. Terminal speed is an outcome of these forces, not a setting. Sky haze is a visual approximation of the same air.");
   let aero = field("Flight model · baseline");
   small(aero, "One aerodynamic force model. Experimental baseline; coefficients are locked for the first playtests.");
   let trimRead = text(aero, "", "readout");
   function updateTrim() {
-    let c = flightCoefficients(FLIGHT_BASE.trim), ratio = c.cl / c.cd, g = gravityAt(0), v = cfg.airDensity0 > 0 && cfg.terminalMode !== "vacuum" ? Math.sqrt(2 * cfg.pilotMass * g / (cfg.airDensity0 * cfg.wingArea * Math.hypot(c.cl, c.cd))) : 0;
-    trimRead.textContent = (cfg.pilotMass / cfg.wingArea).toFixed(1) + " kg/m² wing loading · " + (cfg.terminalMode === "vacuum" || cfg.airDensity0 === 0 ? "vacuum" : (v * 3.6).toFixed(0) + " km/h trim estimate · " + ratio.toFixed(2) + ":1 L/D");
+    let c = flightCoefficients(FLIGHT_BASE.trim), ratio = c.cl / c.cd, g = gravityAt(0), rho = airDensity(0), v = rho > 0 ? Math.sqrt(2 * cfg.pilotMass * g / (rho * cfg.wingArea * Math.hypot(c.cl, c.cd))) : 0;
+    trimRead.textContent = (cfg.pilotMass / cfg.wingArea).toFixed(1) + " kg/m² wing loading · " + (rho <= 0 ? "vacuum" : (v * 3.6).toFixed(0) + " km/h trim estimate · " + ratio.toFixed(2) + ":1 L/D");
   }
   range(aero, "Total flight mass", 50, 140, 1, () => cfg.pilotMass, v => {
     cfg.pilotMass = v;
@@ -6957,7 +7141,7 @@ function buildSettings() {
   range(aero, "Turn coordination", 0, 1, .05, () => cfg.turnCoordination, v => cfg.turnCoordination = v, v => v ? Math.round(v * 100) + "%" : "Off");
   small(aero, "W dives, S flares, A/D bank. Airflow holds the suit near the angle of attack the pitch input asks for (full flare stops just short of stall) and swings the nose into the relative wind, so the body follows the flight path. Banking tilts the lift; turn coordination adds the extra flare a level turn needs, so banking carves a turn instead of a sinking spiral. Every airflow moment scales with dynamic pressure, so authority fades in thin air and is absent in vacuum, where you fall ballistically and keep your momentum; there, and under boost, a direct body actuator still lets you orient. Thrust follows the body axis.");
   buttons(aero, [ [ 0, "Reset flight baseline" ] ], () => {
-    for (let k of [ "pilotMass", "wingArea", "terminalMode", "airDensity0", "airScaleHeight", "brakeDrag", "flightInputTime", "bankMode", "bankLimit", "turnCoordination", "brakeMode", "brakeStrength", "brakeThrottle", "boost", "throttle" ]) cfg[k] = defaults[k];
+    for (let k of [ "pilotMass", "wingArea", "terminalMode", "seaLevelPressure", "atmosphereTop", "atmosphereTopAuto", "brakeDrag", "flightInputTime", "bankMode", "bankLimit", "turnCoordination", "brakeMode", "brakeStrength", "brakeThrottle", "boost", "throttle" ]) cfg[k] = defaults[k];
     if (player) player.flightControl = null;
     buildSettings();
   });
