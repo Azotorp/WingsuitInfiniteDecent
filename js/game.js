@@ -1,7 +1,7 @@
 // Main game entry point: WebGL, spherical terrain streaming, flight, UI and input.
 import {
   defaults
-} from "./config.js?v=0.20.0-atmosphere1";
+} from "./config.js?v=0.20.1-pressure1";
 
 import {
   clamp,
@@ -2848,6 +2848,18 @@ function roundDistance(m) {
   // Three significant figures: 99.9 km, 264 km, 1,000 km, 850 m.
   const km = Math.abs(m) >= 1e3, v = Number((km ? m / 1e3 : m).toPrecision(3));
   return v.toLocaleString("en-CA") + (km ? " km" : " m");
+}
+
+const PSI_PER_ATM = 14.6959;
+
+// Pressure readout: 1,072 · 92 · 1.00 · 0.312 · 0.00451 · 3.2e-6.
+function pressureText(v) {
+  return v >= 100 ? Math.round(v).toLocaleString("en-CA") : v >= 1 ? v.toFixed(2) : v >= 1e-3 ? String(Number(v.toPrecision(3))) : v.toExponential(1);
+}
+
+// Tape tick labels: 1,000 · 50 · 2 · 0.5 · 0.02 · 5e-5.
+function pressureTick(v) {
+  return v >= 1 ? Math.round(v).toLocaleString("en-CA") : v >= 1e-3 ? String(Number(v.toPrecision(1))) : v.toExponential(0);
 }
 
 function seaLevelAtm() {
@@ -5985,7 +5997,8 @@ function drawInstruments(p) {
     c.font = "600 " + (compact ? font * .78 : font * .9) + "px system-ui";
     let outer = 0;
     for (let a = start; a <= end; a++) if (a % 2 === 0) outer = Math.max(outer, c.measureText(side < 0 ? secondary(a * step) : primary(a * step)).width);
-    let margin = 5, x = side < 0 ? margin + outer + 11 * scale : W - margin - outer - 11 * scale;
+    let margin = 5, x = side < 0 ? margin + outer + 11 * scale : W - margin - outer - 11 * scale, inner = 0;
+    for (let a = start; a <= end; a++) if (a % 2 === 0) inner = Math.max(inner, c.measureText(side < 0 ? primary(a * step) : secondary(a * step)).width);
     line(x, top, x, bottom, muted);
     for (let a = start; a <= end; a++) {
       let y = mid + (value / step - a) * per;
@@ -6009,10 +6022,37 @@ function drawInstruments(p) {
     c.font = "700 " + Math.max(7, size) + "px system-ui";
     txt(combined, side < 0 ? 5 : W - 5, bottom + 15 * scale, side < 0 ? "left" : "right", yellow);
     c.font = "600 " + font + "px system-ui";
+    return side < 0 ? x + 11 * scale + inner : x - 11 * scale - inner;
+  }
+  // Air pressure tape: log scale in atmospheres, higher pressure lower down so it scrolls with
+  // the altitude tape. Labels in atm; the live reading below shows atm and psi.
+  function pressureTape(edge) {
+    const cyan = "#8fdcff", atm = airPressure(p.y) / SEA_LEVEL_PA, lv = Math.log10(Math.max(atm, 1e-12)), per = (bottom - top) / 1.2;
+    const x = edge - 10 * scale;
+    c.font = "600 " + (compact ? font * .74 : font * .82) + "px system-ui";
+    line(x, top, x, bottom, muted);
+    if (atm > 0) {
+      for (let d = Math.floor(lv - .6) - 1; d <= Math.ceil(lv + .6); d++) for (let m = 1; m <= 9; m++) {
+        const y = mid - (lv - (d + Math.log10(m))) * per;
+        if (y < top || y > bottom) continue;
+        const major = m === 1 || m === 2 || m === 5;
+        line(x - (major ? 6 : 3) * scale, y, x + (major ? 6 : 3) * scale, y, muted);
+        if (major && Math.abs(y - mid) > font * .9) txt(pressureTick(m * Math.pow(10, d)), x - 9 * scale, y, "right", muted);
+      }
+    }
+    c.lineWidth = 2.2 * scale;
+    line(x - 11 * scale, mid, x + 11 * scale, mid, cyan);
+    c.lineWidth = 1.4 * scale;
+    c.font = "600 " + font + "px system-ui";
+    txt("PRES", x, top - 13 * scale);
+    c.font = "700 " + (compact ? font * .82 : font) + "px system-ui";
+    txt(atm > 0 ? pressureText(atm) + " atm  " + pressureText(atm * PSI_PER_ATM) + " psi" : "VACUUM · 0 atm", W - 5, bottom + 31 * scale, "right", cyan);
+    c.font = "600 " + font + "px system-ui";
   }
   let kmh = p.speed * 3.6, mach = p.speed / soundSpeed(p.y), useMach = mach >= cfg.machSwitch, spdStep = tapeStep(kmh, 20), altStep = tapeStep(p.y, 100);
   tape(-1, kmh, spdStep, "SPD", v => v < 0 ? "" : useMach ? (v / 3.6 / soundSpeed(p.y)).toFixed(2) : fmt(v / 3.6), v => v < 0 ? "" : fmt(v), speedSecondary(p.speed, p.y), fmt(kmh) + " km/h");
-  tape(1, p.y, altStep, "ALT", v => fmt(v * 3.280839895), v => formatDistance(v), fmt(p.y * 3.280839895) + " ft", formatDistance(p.y));
+  const altEdge = tape(1, p.y, altStep, "ALT", v => fmt(v * 3.280839895), v => formatDistance(v), fmt(p.y * 3.280839895) + " ft", formatDistance(p.y));
+  pressureTape(altEdge - 6 * scale);
   if (p.takeoff) txt(p.jumping ? "JUMP · FEET FIRST" : "WINGSUIT LAUNCH", cx, H * (mobile ? .65 : .735), "center", "#ffe16d");
   let aero = p.aero;
   if (aero && !orbitLock && !p.takeoff) {
@@ -7057,7 +7097,7 @@ function buildSettings() {
   // Sea-level pressure: 0 → 1 atm eases in (0.99, 0.98 … then faster toward 0); above 1 atm,
   // whole atmospheres on a log scale up to the pressure at the bottom of Challenger Deep.
   const ATM_SPLIT = .4, ATM_EASE = 1.4;
-  const atmText = v => v <= 0 ? "0 atm · vacuum" : v >= 1 ? Math.round(v).toLocaleString("en-CA") + " atm" : (v >= .1 ? v.toFixed(2) : v >= .01 ? v.toFixed(3) : v.toFixed(4)) + " atm";
+  const atmText = v => v <= 0 ? "0 atm · vacuum" : (v >= 1 ? Math.round(v).toLocaleString("en-CA") : v >= .1 ? v.toFixed(2) : v >= .01 ? v.toFixed(3) : v.toFixed(4)) + " atm · " + pressureText(v * PSI_PER_ATM) + " psi";
   const pressureSlider = mappedRange(phy, "Sea-level air pressure", {
     get: () => cfg.seaLevelPressure,
     set: v => {
