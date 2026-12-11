@@ -2137,14 +2137,14 @@ function selectOrbitSpeed(multiplier){
     orbitNotice="ORBIT RELEASED · momentum retained";orbitNoticeUntil=performance.now()+3500;return;
   }
   if(orbitCruise){
-    orbitCruise.multiplier=multiplier;orbitAvoidScan=null;
+    orbitCruise.multiplier=multiplier;orbitCruise.free=false;orbitAvoidScan=null;
     const old=Math.hypot(...p.vel),speed=cruiseSpeed(p.y,multiplier);
     p.vel=old>1e-8?mul(p.vel,speed/old):mul(direction(p),speed);
     p.speed=speed;pathStamp=-Infinity;updateTopSpeed(p);return;
   }
   if(orbitLock)releaseOrbit();
   clearTouch();boostLatched=false;spaceBoost=false;boostHeld=false;brakeHeld=false;
-  orbitCruise={pitch:0,bank:0,multiplier};orbitAvoidScan=null;
+  orbitCruise={pitch:0,bank:0,multiplier,free:false,freeSpeed:0};orbitAvoidScan=null;
   p.pitch=0;p.bank=0;p.attitude=levelFrame(p.yaw);p.flightControl=null;p.aero=null;p.takeoff=false;p.jumping=false;p.stalled=false;
   p.speed=cruiseSpeed(p.y,multiplier);p.vel=[Math.sin(p.yaw)*p.speed,0,Math.cos(p.yaw)*p.speed];p.gLoad=0;
   pathStamp=-Infinity;updateTopSpeed(p);
@@ -2154,18 +2154,27 @@ function selectOrbitSpeed(multiplier){
 function orbitPathPoint(u,t,a){return add(mul(u,Math.cos(a)),mul(t,Math.sin(a)));}
 function orbitTerrainAt(u,t,a){const q=chart(mul(orbitPathPoint(u,t,a),radius()));return groundHeight(q[0],q[2]);}
 const ORBIT_CLEARANCE=8;
-function orbitAvoidTarget(p,u,t,speed,vertical=0){
-  if(!orbitAvoid||p.y>cfg.maxHeight+ORBIT_CLEARANCE+Math.max(0,-vertical)*6){orbitAvoidScan=null;return -Infinity;}
+// Auto-avoid looks ahead far enough to out-climb the tallest possible terrain
+// at the steepest allowed climb, and reports the gentlest climb slope that
+// clears everything ahead. You start climbing early at just that angle and
+// level off once clear, holding the new altitude until higher ground appears.
+const ORBIT_MAX_SLOPE=.5;
+function orbitAvoidReach(speed){return Math.max(30,speed*6,(cfg.maxHeight+ORBIT_CLEARANCE)/ORBIT_MAX_SLOPE*1.3);}
+function orbitAvoidPlan(p,u,t,speed,vertical=0){
+  if(!orbitAvoid||p.y>cfg.maxHeight+ORBIT_CLEARANCE+Math.max(0,-vertical)*6){orbitAvoidScan=null;return null;}
   const now=performance.now(),R=radius()+p.y;
   if(!orbitAvoidScan||now-orbitAvoidScan.time>220||dot(t,orbitAvoidScan.t)<.997||Math.abs(p.y-orbitAvoidScan.alt)>Math.max(50,speed*.2)){
-    const arc=Math.min(Math.PI*.35,Math.max(30,speed*5)/Math.max(1,R));
-    const count=Math.max(12,Math.min(160,Math.ceil(arc*radius()/Math.max(12,speed*.035))));
-    let highest=orbitTerrainAt(u,t,0);
-    for(let i=1;i<=count;i++)highest=Math.max(highest,orbitTerrainAt(u,t,arc*i/count));
-    orbitAvoidScan={time:now,t:t.slice(),alt:p.y,target:highest+ORBIT_CLEARANCE};
+    const arc=Math.min(Math.PI*.35,orbitAvoidReach(speed)/Math.max(1,R));
+    const count=Math.max(12,Math.min(200,Math.ceil(arc*radius()/Math.max(12,speed*.035))));
+    let highest=-Infinity;const samples=[];
+    for(let i=1;i<=count;i++){const a=arc*i/count,h=orbitTerrainAt(u,t,a)+ORBIT_CLEARANCE;highest=Math.max(highest,h);samples.push([a*R,h]);}
+    orbitAvoidScan={time:now,t:t.slice(),alt:p.y,target:highest,samples};
   }
-  return orbitAvoidScan.target;
+  let slope=0;
+  for(const [x,h] of orbitAvoidScan.samples)slope=Math.max(slope,(h-p.y)/Math.max(1,x));
+  return {target:orbitAvoidScan.target,slope};
 }
+function orbitAvoidTarget(p,u,t,speed,vertical=0){const plan=orbitAvoidPlan(p,u,t,speed,vertical);return plan?plan.target:-Infinity;}
 function orbitSweep(u,t,angle,startAlt,endAlt,avoid){
   if(Math.min(startAlt,endAlt)>cfg.maxHeight+(avoid?ORBIT_CLEARANCE:1.1))return {floor:-Infinity,hit:null};
   const length=Math.abs(angle)*(radius()+Math.max(startAlt,endAlt)),n=Math.max(1,Math.min(1024,Math.ceil(length/Math.max(.25,Math.min(3,radius()*.005)))));
@@ -2182,36 +2191,62 @@ function orbitSweep(u,t,angle,startAlt,endAlt,avoid){
   }
   return {floor,hit:null};
 }
+// One orbit-cruise step. Locked: level flight at true orbital speed for the
+// current altitude; the stick pitches up to 35° and eases back to level.
+// Free: the speed captured when you went free is kept exactly; the stick
+// pitches the flight path through any angle and it stays where you leave it.
+// plan(state,u,t,speed,climb) returns the avoid plan; on impact the step
+// returns {hit}. The live wrapper handles crashes; the forecast just stops.
+function cruiseAdvance(st,o,ctl,rudder,dt,plan,terrain=orbitSweep){
+  const B=basis(st.x,st.z),u=B[1],free=!!o.free;
+  const speed=free?o.freeSpeed:cruiseSpeed(st.y,o.multiplier);
+  if(free)st.pitch=clamp(st.pitch+ctl.dive*1.3*dt,-1.5,1.5);
+  else st.pitch=mix(st.pitch,ctl.dive*(35*Math.PI/180),1-Math.exp(-dt*4));
+  st.bank=mix(st.bank,-ctl.turn*(35*Math.PI/180),1-Math.exp(-dt*4));
+  // Positive right input decreases yaw (the game's ground/flight handedness).
+  st.yaw=st.yaw-(ctl.turn*.48+rudder*.65)*dt;
+  const t=norm(global([Math.sin(st.yaw),0,Math.cos(st.yaw)],B));
+  const climb=-Math.sin(st.pitch)*speed;
+  let endAlt=st.y+climb*dt;
+  const avoid=plan?plan(st,u,t,speed,climb):null;
+  if(avoid){
+    if(avoid.slope>0)endAlt=Math.max(endAlt,st.y+speed*Math.min(ORBIT_MAX_SLOPE,avoid.slope*1.15+.002)*dt);
+    if(avoid.target>endAlt&&climb<0)endAlt=Math.max(endAlt,Math.min(st.y,avoid.target));
+  }
+  const angle=speed*Math.cos(st.pitch)*dt/Math.max(1,radius()+(st.y+endAlt)*.5);
+  const sweep=terrain(u,t,angle,st.y,endAlt,!!avoid);
+  if(sweep.hit)return {hit:sweep.hit,speed,B};
+  if(avoid)endAlt=Math.max(endAlt,sweep.floor);
+  const oldAlt=st.y,dir=orbitPathPoint(u,t,angle),q=chart(mul(dir,radius())),tNext=orbitPathPoint(t,mul(u,-1),angle);
+  st.x=q[0];st.z=q[2];st.y=Math.max(-radius()+1,endAlt);
+  const h=local(tNext,basis(st.x,st.z)),newSpeed=free?o.freeSpeed:cruiseSpeed(st.y,o.multiplier);
+  st.yaw=Math.atan2(h[0],h[2]);
+  const vy=clamp((st.y-oldAlt)/Math.max(dt,1e-8),-newSpeed,newSpeed),hs=Math.sqrt(Math.max(0,newSpeed*newSpeed-vy*vy));
+  return {speed:newSpeed,vy,hs,distance:newSpeed*dt};
+}
 function orbitCruiseStep(p,dt){
   const o=orbitCruise,ctl=flightControls(),rudder=clamp((keys.e?1:0)-(keys.q?1:0)+rudderTouch,-1,1);
-  const speed=cruiseSpeed(p.y,o.multiplier),B=basis(p.x,p.z),u=B[1];
-  const pitchTarget=ctl.dive*(35*Math.PI/180),response=1-Math.exp(-dt*4);
-  o.pitch=mix(o.pitch,pitchTarget,response);o.bank=mix(o.bank,-ctl.turn*(35*Math.PI/180),response);
-  // Q/E apply pure yaw. Normal bank steering remains available with A/D.
-  // Match the existing ground/flight handedness: positive right input decreases yaw.
-  const yaw=p.yaw-(ctl.turn*.48+rudder*.65)*dt;
-  const t=norm(global([Math.sin(yaw),0,Math.cos(yaw)],B));
-  const climb=-Math.sin(o.pitch)*speed;
-  const wanted=orbitAvoidTarget(p,u,t,speed,climb);
-  let endAlt=p.y+climb*dt;
-  if(wanted>p.y)endAlt=Math.max(endAlt,p.y+Math.min(wanted-p.y,speed*.40*dt));
-  if(orbitAvoid&&wanted> endAlt&&climb<0)endAlt=Math.max(endAlt,Math.min(p.y,wanted));
-  const angle=speed*Math.cos(o.pitch)*dt/Math.max(1,radius()+(p.y+endAlt)*.5);
-  const sweep=orbitSweep(u,t,angle,p.y,endAlt,orbitAvoid);
-  if(sweep.hit){
-    [p.x,p.y,p.z]=sweep.hit.q;p.distance+=speed*dt*sweep.hit.fraction;
-    clearOrbitModes();recoverImpact(p,sweep.hit.ground,global(p.vel,B),"Orbit cruise terrain");return;
+  const st={x:p.x,y:p.y,z:p.z,yaw:p.yaw,pitch:o.pitch,bank:o.bank};
+  const r=cruiseAdvance(st,o,ctl,rudder,dt,(s,u,t,speed,climb)=>orbitAvoidPlan(p,u,t,speed,climb));
+  o.pitch=st.pitch;o.bank=st.bank;
+  if(r.hit){
+    [p.x,p.y,p.z]=r.hit.q;p.distance+=r.speed*dt*r.hit.fraction;
+    clearOrbitModes();recoverImpact(p,r.hit.ground,global(p.vel,r.B),"Orbit cruise terrain");return;
   }
-  if(orbitAvoid)endAlt=Math.max(endAlt,sweep.floor);
-  const oldAlt=p.y,dir=orbitPathPoint(u,t,angle),q=chart(mul(dir,radius())),tNext=orbitPathPoint(t,mul(u,-1),angle);
-  p.x=q[0];p.z=q[2];p.y=Math.max(-radius()+1,endAlt);
-  const h=local(tNext,basis(p.x,p.z)),newSpeed=cruiseSpeed(p.y,o.multiplier);
-  p.yaw=Math.atan2(h[0],h[2]);
-  const vy=clamp((p.y-oldAlt)/Math.max(dt,1e-8),-newSpeed,newSpeed),hs=Math.sqrt(Math.max(0,newSpeed*newSpeed-vy*vy));
-  p.vel=[Math.sin(p.yaw)*hs,vy,Math.cos(p.yaw)*hs];p.speed=newSpeed;
-  p.pitch=-Math.atan2(vy,hs);p.bank=o.bank;p.attitude=levelFrame(p.yaw,p.pitch,p.bank);
+  p.x=st.x;p.y=st.y;p.z=st.z;p.yaw=st.yaw;
+  p.vel=[Math.sin(p.yaw)*r.hs,r.vy,Math.cos(p.yaw)*r.hs];p.speed=r.speed;
+  p.pitch=-Math.atan2(r.vy,r.hs);p.bank=o.bank;p.attitude=levelFrame(p.yaw,p.pitch,p.bank);
   p.gLoad=0;p.stalled=false;p.brakeAccel=0;p.aero=null;p.flightControl=null;p.takeoff=false;
-  p.distance+=newSpeed*dt;p.highest=Math.max(p.highest,p.y);updateTopSpeed(p);
+  p.distance+=r.distance;p.highest=Math.max(p.highest,p.y);updateTopSpeed(p);
+}
+// Free keeps your current speed and lets you fly any direction; locking
+// again recomputes true orbital speed for your altitude and levels you out.
+function toggleOrbitFree(){
+  if(!orbitCruise||!player)return;
+  const o=orbitCruise,p=player;
+  if(o.free){o.free=false;o.freeSpeed=0;orbitNotice="ORBIT LOCKED · speed set for "+formatDistance(p.y);}
+  else{o.free=true;o.freeSpeed=p.speed;orbitNotice="ORBIT FREE · holding "+fmt(p.speed*3.6)+" km/h";}
+  orbitNoticeUntil=performance.now()+2500;pathStamp=-Infinity;
 }
 function bindOrbitRudder(id,sign){
   const b=$(id);let pointer=null;
@@ -2410,8 +2445,8 @@ function orbitCollision(o, start, delta) {
 function orbitStep(p,dt){
   const o=orbitLock;
   if(orbitAvoid){
-    const state=orbitState(o,o.angle),v=orbitSpeed(o.alt),target=orbitAvoidTarget(p,state.u,state.t,v);
-    let next=o.alt+Math.min(Math.max(0,target-o.alt),v*.40*dt);
+    const state=orbitState(o,o.angle),v=orbitSpeed(o.alt),plan=orbitAvoidPlan({...p,y:o.alt},state.u,state.t,v);
+    let next=plan&&plan.slope>0?o.alt+v*Math.min(ORBIT_MAX_SLOPE,plan.slope*1.15+.002)*dt:o.alt;
     const angle=v*dt/Math.max(1,radius()+next),sweep=orbitSweep(state.u,state.t,angle,o.alt,next,true);
     o.alt=Math.max(next,sweep.floor);
   }
@@ -5725,21 +5760,82 @@ function predictFlight(p, powered, braking = false, controls = flightControls(),
   };
 }
 
-// In orbit cruise you hold altitude along a great circle, so forecast that:
-// one lap around the planet from where you are, in the direction you move.
+// Orbit-cruise forecast: replay the same cruise step on a copy of your state
+// for up to a minute with your current stick and rudder held, using a terrain
+// profile sampled along that track for auto-avoid, then continue the lap at
+// the final altitude so the glass rings the planet.
 function predictCruise(p) {
-  const pos = world([ p.x, p.y, p.z ]), u = norm(pos), B = basis(p.x, p.z), v = global(p.vel, B), Rr = radius() + p.y, speed = Math.max(1, p.speed || Math.hypot(...p.vel));
-  let t = sub(v, mul(u, dot(v, u)));
-  if (Math.hypot(...t) < 1e-6) t = global(bodyFrame(p).f, B), t = sub(t, mul(u, dot(t, u)));
-  t = norm(t);
-  const sweep = Math.PI * 2 * .985, n = 1440, points = [], times = [], speeds = [];
-  for (let i = 0; i <= n; i++) {
-    const a = sweep * i / n;
+  const o = { ...orbitCruise }, ctl = flightControls(), rudder = clamp((keys.e ? 1 : 0) - (keys.q ? 1 : 0) + rudderTouch, -1, 1);
+  const st = { x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: orbitCruise.pitch, bank: orbitCruise.bank };
+  const speed0 = Math.max(1, o.free ? o.freeSpeed : cruiseSpeed(p.y, o.multiplier)), lap = Math.PI * 2 * (radius() + p.y) * .985;
+  // About 400 steps at most: the forecast must stay cheap at orbital speed.
+  const dt = clamp(Math.max(400 / speed0, 45 / 400), .02, .25), simTime = Math.min(45, lap / speed0), steps = Math.ceil(simTime / dt);
+  const points = [ world([ p.x, p.y, p.z ]) ], times = [ 0 ], speeds = [ speed0 ];
+  // Terrain profile along the held-steering track, for the avoid plan.
+  const track = [], probe = { x: p.x, z: p.z, yaw: p.yaw };
+  const needTerrain = orbitAvoid || p.y < cfg.maxHeight + 50 || ctl.dive > 0 || o.free;
+  let along = 0;
+  for (let i = 0; i < steps && needTerrain; i++) {
+    const B = basis(probe.x, probe.z), u = B[1];
+    probe.yaw -= (ctl.turn * .48 + rudder * .65) * dt;
+    const t = norm(global([ Math.sin(probe.yaw), 0, Math.cos(probe.yaw) ], B)), angle = speed0 * dt / radius(), q = chart(mul(orbitPathPoint(u, t, angle), radius())), h = local(orbitPathPoint(t, mul(u, -1), angle), basis(q[0], q[2]));
+    probe.x = q[0];
+    probe.z = q[2];
+    probe.yaw = Math.atan2(h[0], h[2]);
+    along += speed0 * dt;
+    track.push([ along, groundHeight(q[0], q[2]) + ORBIT_CLEARANCE ]);
+  }
+  let travelled = 0, time = 0, hit = null, k = 0;
+  const reach = orbitAvoidReach(speed0);
+  const plan = orbitAvoid ? (s, u, t, speed, climb) => {
+    if (s.y > cfg.maxHeight + ORBIT_CLEARANCE + Math.max(0, -climb) * 6) return null;
+    while (k < track.length && track[k][0] <= travelled) k++;
+    let slope = 0, target = -Infinity;
+    for (let j = k; j < track.length && track[j][0] - travelled <= reach; j++) {
+      target = Math.max(target, track[j][1]);
+      slope = Math.max(slope, (track[j][1] - s.y) / Math.max(1, track[j][0] - travelled));
+    }
+    return { target: target, slope: slope };
+  } : null;
+  // Ground checks use the same sampled profile instead of a dense sweep per step.
+  const groundAt = d => {
+    if (!track.length) return -Infinity;
+    let j = Math.min(track.length - 1, Math.max(0, Math.round(d / Math.max(1, track[0][0])) - 1));
+    return track[j][1] - ORBIT_CLEARANCE;
+  };
+  const terrain = (u, t, angle, startAlt, endAlt, avoid) => {
+    const g = groundAt(travelled + angle * radius());
+    if (!avoid && endAlt <= g + 1.1) {
+      const dir = orbitPathPoint(u, t, angle), q = chart(mul(dir, radius()));
+      return { floor: g + ORBIT_CLEARANCE, hit: { q: [ q[0], g + 1.1, q[2] ], ground: g, fraction: 1 } };
+    }
+    return { floor: g + ORBIT_CLEARANCE, hit: null };
+  };
+  for (let i = 0; i < steps; i++) {
+    const r = cruiseAdvance(st, o, ctl, rudder, dt, plan, terrain);
+    if (r.hit) {
+      hit = world([ r.hit.q[0], r.hit.q[1], r.hit.q[2] ]);
+      points.push(hit);
+      time += dt * r.hit.fraction;
+      times.push(time);
+      speeds.push(r.speed);
+      return { points: points, speeds: speeds, times: times, hit: hit, hitAltitude: r.hit.ground, seconds: time, distance: travelled, collisionChecks: 0, complete: true };
+    }
+    travelled += r.distance;
+    time += dt;
+    points.push(world([ st.x, st.y, st.z ]));
+    times.push(time);
+    speeds.push(r.speed);
+  }
+  // Rest of the lap: hold altitude and heading along the great circle.
+  const B = basis(st.x, st.z), u = B[1], t = norm(global([ Math.sin(st.yaw), 0, Math.cos(st.yaw) ], B)), Rr = radius() + st.y, rest = Math.max(0, lap - travelled), n = 720, speed = speeds.at(-1);
+  for (let i = 1; i <= n && rest > 0; i++) {
+    const a = rest / Rr * i / n;
     points.push(mul(orbitPathPoint(u, t, a), Rr));
-    times.push(a * Rr / speed);
+    times.push(time + a * Rr / speed);
     speeds.push(speed);
   }
-  return { points: points, speeds: speeds, times: times, hit: null, seconds: times.at(-1), distance: sweep * Rr, collisionChecks: 0, complete: true };
+  return { points: points, speeds: speeds, times: times, hit: null, seconds: times.at(-1), distance: travelled + rest, collisionChecks: 0, complete: true };
 }
 
 function refreshPrediction(p) {
@@ -5962,14 +6058,16 @@ const tp = locations(makeProgram(trajectoryVS, trajectoryFS), [ "a", "b", "corne
 // away and fade over the trail time.
 const ribbonDerivatives = !!gl.getExtension("OES_standard_derivatives");
 
-const ribbonVS = "precision " + precision + " float;attribute vec3 center;attribute vec3 side;attribute float across;attribute float dist;attribute float station;attribute float age;attribute float face;uniform mat4 rot;uniform mat4 proj;uniform vec2 viewport;uniform vec3 tileRel;uniform float minPx;varying float vAcross;varying float vDist;varying float vStation;varying float vAge;varying float vFace;varying float vEye;void main(){vec3 c=center+tileRel;vec4 vc=rot*vec4(c,1.),ve=rot*vec4(c+side,1.);float k=1.;if(vc.z<-.1&&ve.z<-.1){vec4 pc=proj*vc,pe=proj*ve;float px=length((pe.xy/pe.w-pc.xy/pc.w)*viewport*.5);if(px>1e-4&&px<minPx)k=minPx/px;}vec4 v=rot*vec4(c+side*across*k,1.);vAcross=across;vDist=dist;vStation=station;vAge=age;vFace=face;vEye=-v.z;gl_Position=proj*v;}";
+// Behind you each glass shard is its own triangle: in the last third of its
+// life it drifts away from the path and falls under gravity.
+const ribbonVS = "precision " + precision + " float;attribute vec3 center;attribute vec3 side;attribute float across;attribute float dist;attribute float station;attribute float age;attribute float face;attribute vec3 bary;attribute vec2 shard;uniform mat4 rot;uniform mat4 proj;uniform vec2 viewport;uniform vec3 tileRel;uniform float minPx;uniform float kind;uniform float maxAge;uniform vec3 down;varying float vAcross;varying float vDist;varying float vStation;varying float vAge;varying float vFace;varying float vEye;varying vec3 vBary;void main(){vec3 c=center+tileRel;vec4 vc=rot*vec4(c,1.),ve=rot*vec4(c+side,1.);float k=1.;if(vc.z<-.1&&ve.z<-.1){vec4 pc=proj*vc,pe=proj*ve;float px=length((pe.xy/pe.w-pc.xy/pc.w)*viewport*.5);if(px>1e-4&&px<minPx)k=minPx/px;}vec3 pos=c+side*across*k;if(kind>.5){float sep=max(0.,age-maxAge*.6667);vec3 outward=normalize(side)*(shard.x<0.?-1.:1.);pos+=outward*(.4+shard.y)*sep*1.2-down*(shard.y-.5)*sep*.8+down*2.45*sep*sep;}vec4 v=rot*vec4(pos,1.);vAcross=across;vDist=dist;vStation=station;vAge=age;vFace=face;vBary=bary;vEye=-v.z;gl_Position=proj*v;}";
 
 // Slabs: each slab of the finest readable size is centred on its mark (1 m,
 // 2 m, 3 m ...), darker toward its seams and brightest at the mark, with a
 // thin carved line exactly on it. A slab takes the colour of the largest size
 // its mark is a multiple of (every 10th 1 m slab is green, every 100th blue
 // ...). When a size streams past too fast it hands over to the next size up.
-const ribbonFS = (ribbonDerivatives ? "#extension GL_OES_standard_derivatives : enable\n#define RIBBON_DERIV 1\n" : "") + `precision ${precision} float;uniform vec3 palette[8];uniform float rankVis[8];uniform float rankStep[8];uniform float rankOff[8];uniform float rankIdx[8];uniform float kind;uniform float time;uniform float opacity;uniform float hitDist;uniform float endDist;uniform float maxAge;uniform float halfWidth;varying float vAcross;varying float vDist;varying float vStation;varying float vAge;varying float vFace;varying float vEye;
+const ribbonFS = (ribbonDerivatives ? "#extension GL_OES_standard_derivatives : enable\n#define RIBBON_DERIV 1\n" : "") + `precision ${precision} float;uniform vec3 palette[8];uniform float rankVis[8];uniform float rankStep[8];uniform float rankOff[8];uniform float rankIdx[8];uniform float kind;uniform float time;uniform float opacity;uniform float hitDist;uniform float endDist;uniform float maxAge;uniform float halfWidth;varying float vAcross;varying float vDist;varying float vStation;varying float vAge;varying float vFace;varying float vEye;varying vec3 vBary;
 vec2 rHash2(vec2 p){p=vec2(dot(p,vec2(127.1,311.7)),dot(p,vec2(269.5,183.3)));return fract(sin(p)*43758.5453);}
 vec3 tierColor(float idx){vec3 c=palette[0];for(int k=1;k<8;k++)if(float(k)<=idx+.5)c=palette[k];return c;}
 void main(){
@@ -5995,21 +6093,25 @@ void main(){
   alpha=opacity*glass*smoothstep(.8,3.5,vDist)*(1.-smoothstep(endDist*.9,endDist,vDist))*smoothstep(.4,2.5,vEye);
   if(hitDist>0.&&vDist>hitDist-max(8.,hitDist*.04)){col=vec3(1.,.16,.1);alpha=max(alpha,opacity*(.55+.35*sin(time*12.)));}
  }else{
-  float u=clamp(vAge/max(maxAge,.001),0.,1.);
-  vec2 q=vec2(vStation,vAcross*halfWidth)/max(.15,halfWidth*.6),cell=floor(q),fr=fract(q);
-  float f1=9.,f2=9.;vec2 id=vec2(0.);
-  for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){vec2 o=vec2(float(x),float(y)),pt=o+rHash2(cell+o);float d=length(pt-fr);if(d<f1){f2=f1;f1=d;id=cell+o;}else if(d<f2)f2=d;}
-  if(rHash2(id+17.).x<smoothstep(.15,1.,u))discard;
-  float crack=(1.-smoothstep(0.,.07,f2-f1))*smoothstep(0.,.18,u);
+  // Solid for the first third of its life, cracking along shard edges in
+  // the middle third, then (in the vertex shader) drifting apart and falling
+  // while it fades out over the last third.
+  float u=clamp(vAge/max(maxAge,.001),0.,1.),edgeB=min(min(vBary.x,vBary.y),vBary.z);
+  #ifdef RIBBON_DERIV
+  float ew=max(fwidth(edgeB),1e-5),crackLine=1.-smoothstep(ew*.8,ew*2.2,edgeB);
+  #else
+  float crackLine=1.-smoothstep(.02,.05,edgeB);
+  #endif
+  float crack=crackLine*smoothstep(.33,.5,u);
   col=mix(col,vec3(dot(col,vec3(.333))),.35*u);
-  col=mix(col,vec3(1.),crack*.7);
-  alpha=opacity*(glass*pow(1.-u,1.2)+crack*.6*(1.-u))*smoothstep(.6,3.,vDist)*smoothstep(4.,16.,vEye);
+  col=mix(col,vec3(1.),crack*.75);
+  alpha=opacity*(glass+crack*.55)*(1.-smoothstep(.67,1.,u))*smoothstep(.6,3.,vDist)*smoothstep(4.,16.,vEye);
  }
  if(alpha<.003)discard;
  gl_FragColor=vec4(col,clamp(alpha,0.,1.));
 }`;
 
-const rp = locations(makeProgram(ribbonVS, ribbonFS), [ "center", "side", "across", "dist", "station", "age", "face" ], [ "rot", "proj", "viewport", "tileRel", "minPx", "palette[0]", "rankVis[0]", "rankStep[0]", "rankOff[0]", "rankIdx[0]", "kind", "time", "opacity", "hitDist", "endDist", "maxAge", "halfWidth" ]);
+const rp = locations(makeProgram(ribbonVS, ribbonFS), [ "center", "side", "across", "dist", "station", "age", "face", "bary", "shard" ], [ "rot", "proj", "viewport", "tileRel", "minPx", "down", "palette[0]", "rankVis[0]", "rankStep[0]", "rankOff[0]", "rankIdx[0]", "kind", "time", "opacity", "hitDist", "endDist", "maxAge", "halfWidth" ]);
 
 const ribbonBuffer = gl.createBuffer();
 
@@ -6066,7 +6168,7 @@ function ribbonSlab(samples, origin, stationBase, half, drop, thick) {
     const c = sub(q.p, origin);
     return { side: mul(r, half), top: sub(c, mul(up, drop)), bottom: sub(c, mul(up, drop + thick)) };
   });
-  const v = (C, S, across, q, face) => out.push(...C, ...S, across, q.d, q.s - stationBase, q.age || 0, face);
+  const v = (C, S, across, q, face) => out.push(...C, ...S, across, q.d, q.s - stationBase, q.age || 0, face, 1, 1, 1, 0, 0);
   for (let i = 0; i < n - 1; i++) {
     const A = frames[i], B = frames[i + 1], qa = samples[i], qb = samples[i + 1];
     v(A.top, A.side, -1, qa, 0); v(A.top, A.side, 1, qa, 0); v(B.top, B.side, -1, qb, 0);
@@ -6074,6 +6176,43 @@ function ribbonSlab(samples, origin, stationBase, half, drop, thick) {
     for (const sgn of [ -1, 1 ]) {
       v(A.top, A.side, sgn, qa, 1); v(A.bottom, A.side, sgn, qa, 1); v(B.top, B.side, sgn, qb, 1);
       v(A.bottom, A.side, sgn, qa, 1); v(B.bottom, B.side, sgn, qb, 1); v(B.top, B.side, sgn, qb, 1);
+    }
+  }
+  return out;
+}
+
+function shardHash(a, b) {
+  const x = Math.sin(a * 12.9898 + b * 78.233) * 43758.5453;
+  return x - Math.floor(x);
+}
+
+// The glass behind you as separate shards: four irregular pieces across its
+// width per row. Splits and diagonals come from each row's distance mark, so
+// they stay put in the world instead of shimmering as you move.
+function trailShards(samples, origin, stationBase, half, drop) {
+  const out = [], n = samples.length, C = 4;
+  if (n < 2) return out;
+  const rows = samples.map((q, i) => {
+    const t = norm(sub(samples[Math.min(n - 1, i + 1)].p, samples[Math.max(0, i - 1)].p));
+    let r = sub(q.r, mul(t, dot(q.r, t)));
+    if (Math.hypot(...r) < 1e-3) r = cross(norm(q.p), t);
+    r = norm(r);
+    let up = norm(cross(r, t));
+    if (dot(up, norm(q.p)) < 0) up = mul(up, -1);
+    const key = Math.round(q.s * 100) / 100, cols = [];
+    for (let k = 0; k <= C; k++) cols.push(k === 0 ? -1 : k === C ? 1 : -1 + 2 * k / C + (shardHash(key, k) - .5) * 1.1 / C);
+    return { q: q, key: key, side: mul(r, half), top: sub(sub(q.p, origin), mul(up, drop)), cols: cols };
+  });
+  const bary = [ [ 1, 0, 0 ], [ 0, 1, 0 ], [ 0, 0, 1 ] ];
+  for (let i = 0; i < n - 1; i++) {
+    const A = rows[i], B = rows[i + 1];
+    for (let k = 0; k < C; k++) {
+      const a = [ A, A.cols[k] ], b = [ A, A.cols[k + 1] ], c = [ B, B.cols[k] ], d = [ B, B.cols[k + 1] ];
+      const tris = shardHash(A.key + 3.1, k) > .5 ? [ [ a, b, d ], [ a, d, c ] ] : [ [ a, b, c ], [ b, d, c ] ];
+      tris.forEach((tri, m) => {
+        const seed = shardHash(A.key + m * .37, k + 11), mid = (tri[0][1] + tri[1][1] + tri[2][1]) / 3;
+        tri.forEach(([ row, across ], j) => out.push(...row.top, ...row.side, across, row.q.d, row.q.s - stationBase, row.q.age || 0, 0, ...bary[j], mid, seed));
+      });
     }
   }
   return out;
@@ -6089,8 +6228,8 @@ function drawRibbon(data, kind, opacity, minPx, extra) {
   gl.uniform1f(rp.u.maxAge, extra.maxAge || 1);
   gl.bindBuffer(gl.ARRAY_BUFFER, ribbonBuffer);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.DYNAMIC_DRAW);
-  bindAttrs(rp, [ [ "center", 3, 0 ], [ "side", 3, 12 ], [ "across", 1, 24 ], [ "dist", 1, 28 ], [ "station", 1, 32 ], [ "age", 1, 36 ], [ "face", 1, 40 ] ], 44);
-  gl.drawArrays(gl.TRIANGLES, 0, data.length / 11);
+  bindAttrs(rp, [ [ "center", 3, 0 ], [ "side", 3, 12 ], [ "across", 1, 24 ], [ "dist", 1, 28 ], [ "station", 1, 32 ], [ "age", 1, 36 ], [ "face", 1, 40 ], [ "bary", 3, 44 ], [ "shard", 2, 56 ] ], 64);
+  gl.drawArrays(gl.TRIANGLES, 0, data.length / 16);
   unbindAttrs(rp);
 }
 
@@ -6107,7 +6246,7 @@ function drawPrediction(p, eye, rot, proj, w, h) {
       if (i < trail.length - 1) d += Math.hypot(...sub(trail[i + 1].p, trail[i].p));
       samples.push({ p: trail[i].p, r: trail[i].r, d: d, s: trail[i].s ?? here - d, age: Math.max(0, now - trail[i].t) });
     }
-    behind = ribbonSlab(thinSamples(samples, 1200), origin, stationBase, half, drop, thick);
+    behind = trailShards(thinSamples(samples, 600), origin, stationBase, half, drop);
   }
   if (cfg.prediction && prediction.points.length > 1) {
     const segments = prediction.tapeSegments || tapeSegments(prediction.points, prediction.times), passed = predictionProgress(segments, p, origin).station;
@@ -6143,6 +6282,7 @@ function drawPrediction(p, eye, rot, proj, w, h) {
   // Whole-slab index of the base, kept below 1e7 so it stays exact on the GPU.
   gl.uniform1fv(rp.u["rankIdx[0]"], gridSizes.map(step => Math.floor(stationBase / step) % 1e7));
   gl.uniform1f(rp.u.halfWidth, half);
+  gl.uniform3fv(rp.u.down, mul(norm(origin), -1));
   gl.uniform1f(rp.u.time, (performance.now() / 1e3) % 1e4);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   drawRibbon(behind, 1, cfg.trailOpacity, 3 * dpr, { maxAge: cfg.trailSeconds });
@@ -6446,9 +6586,12 @@ function render(dt = 0) {
   $("orbitCruiseToggle").setAttribute("aria-pressed",String(!!orbitCruise));
   $("orbitAvoidToggle").hidden=p.grounded;
   $("orbitAvoidToggle").setAttribute("aria-pressed",String(orbitAvoid));
+  $("orbitFreeToggle").hidden=!orbitCruise;
+  $("orbitFreeToggle").setAttribute("aria-pressed",String(!!orbitCruise?.free));
+  $("orbitFreeToggle").textContent=orbitCruise?.free?"LOCK":"FREE";
   $("rudderLeft").hidden=$("rudderRight").hidden=!launched||crashed||p.grounded;
   $("boost").disabled=!!orbitCruise;$("mobileBrake").disabled=!!orbitCruise;
-  status.textContent=orbitCruise?"ORBIT "+orbitCruise.multiplier+"× · "+fmt(p.speed*3.6)+" km/h · "+(orbitAvoid?"AUTO AVOID ON":"AUTO AVOID OFF"):orbitLock? "ORBIT LOCKED · " + formatDistance(orbitLock.alt) + " · " + fmt(p.speed * 3.6) + " km/h" + (orbitLock.alt <= cfg.maxHeight + 1.1 ? " · TERRAIN POSSIBLE" : "") : orbitNotice;
+  status.textContent=orbitCruise?"ORBIT "+orbitCruise.multiplier+"×"+(orbitCruise.free?" FREE":"")+" · "+fmt(p.speed*3.6)+" km/h · "+(orbitAvoid?"AUTO AVOID ON":"AUTO AVOID OFF"):orbitLock? "ORBIT LOCKED · " + formatDistance(orbitLock.alt) + " · " + fmt(p.speed * 3.6) + " km/h" + (orbitLock.alt <= cfg.maxHeight + 1.1 ? " · TERRAIN POSSIBLE" : "") : orbitNotice;
   syncThrottle();
   syncBrake();
 }
@@ -7571,7 +7714,7 @@ addEventListener("keydown", e => {
   if ([ " ", "arrowup", "arrowdown", "arrowleft", "arrowright", "enter" ].includes(k)) e.preventDefault();
   if (orbitLock && active && [ "w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright", " " ].includes(k)) releaseOrbit();
   if (e.repeat) return;
-  if(k==="o"||k==="i")toggleOrbitMenu();if(k==="u")toggleOrbitAvoid();
+  if(k==="o"||k==="i")toggleOrbitMenu();if(k==="u")toggleOrbitAvoid();if(k==="y")toggleOrbitFree();
   if (k === "b") toggleBoostLatch();
   if (k === "enter" && !active) launch();
   if (k === "l" && !launched && !active) walkLaunch();
@@ -7772,6 +7915,7 @@ $("orbitSpeedExpand").onclick=toggleOrbitMenu;
 for(const b of $("orbitSpeedMenu").querySelectorAll("[data-orbit-speed]"))b.onclick=()=>selectOrbitSpeed(Number(b.dataset.orbitSpeed));
 document.addEventListener("pointerdown",e=>{if(!$("orbitSpeedMenu").hidden&&!$("orbitSelector").contains(e.target))setOrbitMenu(false);});
 $("orbitAvoidToggle").onclick=toggleOrbitAvoid;
+$("orbitFreeToggle").onclick=e=>{e.preventDefault();toggleOrbitFree();};
 bindOrbitRudder("rudderLeft",-1);bindOrbitRudder("rudderRight",1);
 
 $("launch").onclick = launch;
