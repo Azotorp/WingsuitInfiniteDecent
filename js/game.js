@@ -754,7 +754,8 @@ vec3 paintGrid(vec3 lit){
   float rx=min(nestRing(near.x-1.,cy,cell.y,n2,n3,n4),nestRing(near.x,cy,cell.y,n2,n3,n4));
   float rz=min(nestRing(cell.x,cy,near.y-1.,n2,n3,n4),nestRing(cell.x,cy,near.y,n2,n3,n4));
   float dense=1.-smoothstep(.033,.083,max(fw.x,fw.y));
-  float line=max(gridBand(d.x,fw.x,n2.w)*nestAlpha(rx,n0.w,n1.w),gridBand(d.y,fw.y,n2.w)*nestAlpha(rz,n0.w,n1.w))*dense;
+  vec2 along=1.-(1.-n4.z)*(1.-abs(2.*fract(uv)-1.));
+  float line=max(gridBand(d.x,fw.x,n2.w)*nestAlpha(rx,n0.w,n1.w)*along.y,gridBand(d.y,fw.y,n2.w)*nestAlpha(rz,n0.w,n1.w)*along.x)*dense;
   lit=mix(lit,n1.rgb,clamp(line,0.,1.));
  }
  return lit;
@@ -869,7 +870,7 @@ function bindGridPaint(p, we, B, nest) {
     u[1].push(...gridColor(i), n.keep);
     u[2].push(c[0] - bx, c[2] - bz, c[1], cfg.gridRankWidth[i] * dpr);
     u[3].push(lo[0] - bx, hi[0] - bx, lo[2] - bz, hi[2] - bz);
-    u[4].push(lo[1], hi[1], 0, 0);
+    u[4].push(lo[1], hi[1], cfg.gridRankMid[i], 0);
   }
   u.forEach((a, k) => gl.uniform4fv(gridPaintLoc["gridN" + k], a));
 }
@@ -5205,11 +5206,13 @@ function nestReach(nest) {
   return top;
 }
 
-const nestVS = "precision " + precision + " float;attribute vec3 a;attribute vec3 b;attribute vec2 corner;attribute float ring;uniform mat4 rot;uniform mat4 proj;uniform vec2 viewport;uniform float thickness;uniform float minPixel;uniform float maxPixel;uniform vec3 tileRel;uniform float base;uniform float keep;varying float alpha;void main(){vec3 A=a+tileRel,B=b+tileRel;vec4 va=rot*vec4(A,1.),vb=rot*vec4(B,1.);float nearZ=-.16;alpha=ring<.5?base:base*pow(max(keep,.0001),ring);if(alpha<.002||(va.z>nearZ&&vb.z>nearZ)){gl_Position=vec4(2.,2.,2.,1.);alpha=0.;return;}if(va.z>nearZ){float t=(nearZ-va.z)/(vb.z-va.z);va=mix(va,vb,t);}if(vb.z>nearZ){float t=(nearZ-vb.z)/(va.z-vb.z);vb=mix(vb,va,t);}vec4 ca=proj*va,cb=proj*vb;vec2 delta=(cb.xy/cb.w-ca.xy/ca.w)*viewport;float len=length(delta);vec2 n=len>.0001?vec2(-delta.y,delta.x)/len:vec2(0.,1.);vec4 c=mix(ca,cb,corner.x);float px=max(minPixel,thickness*proj[1][1]*viewport.y/(2.*c.w));if(maxPixel>0.)px=min(px,maxPixel);c.xy+=n*corner.y*px/viewport*c.w;gl_Position=c;}";
+const nestVS = "precision " + precision + " float;attribute vec3 a;attribute vec3 b;attribute vec2 corner;attribute float ring;attribute vec2 span;uniform mat4 rot;uniform mat4 proj;uniform vec2 viewport;uniform float thickness;uniform float minPixel;uniform float maxPixel;uniform vec3 tileRel;uniform float base;uniform float keep;varying float alpha;varying float edgeT;void main(){float ta=span.x,tb=span.y;vec3 A=a+tileRel,B=b+tileRel;vec4 va=rot*vec4(A,1.),vb=rot*vec4(B,1.);float nearZ=-.16;alpha=ring<.5?base:base*pow(max(keep,.0001),ring);if(alpha<.002||(va.z>nearZ&&vb.z>nearZ)){gl_Position=vec4(2.,2.,2.,1.);alpha=0.;return;}if(va.z>nearZ){float t=(nearZ-va.z)/(vb.z-va.z);va=mix(va,vb,t);ta=mix(span.x,span.y,t);}if(vb.z>nearZ){float t=(nearZ-vb.z)/(va.z-vb.z);vb=mix(vb,va,t);tb=mix(span.y,span.x,t);}edgeT=mix(ta,tb,corner.x);vec4 ca=proj*va,cb=proj*vb;vec2 delta=(cb.xy/cb.w-ca.xy/ca.w)*viewport;float len=length(delta);vec2 n=len>.0001?vec2(-delta.y,delta.x)/len:vec2(0.,1.);vec4 c=mix(ca,cb,corner.x);float px=max(minPixel,thickness*proj[1][1]*viewport.y/(2.*c.w));if(maxPixel>0.)px=min(px,maxPixel);c.xy+=n*corner.y*px/viewport*c.w;gl_Position=c;}";
 
-const nestFS = "precision " + precision + " float;uniform vec3 color;varying float alpha;void main(){if(alpha<.002)discard;gl_FragColor=vec4(color,alpha);}";
+// Opacity runs from the corner value at both ends of an edge to "mid" times
+// that value at its midpoint, as an even gradient.
+const nestFS = "precision " + precision + " float;uniform vec3 color;uniform float mid;varying float alpha;varying float edgeT;void main(){float a=alpha*(1.-(1.-mid)*(1.-abs(2.*edgeT-1.)));if(a<.002)discard;gl_FragColor=vec4(color,a);}";
 
-const np = locations(makeProgram(nestVS, nestFS), [ "a", "b", "corner", "ring" ], [ "rot", "proj", "viewport", "thickness", "minPixel", "maxPixel", "tileRel", "base", "keep", "color" ]);
+const np = locations(makeProgram(nestVS, nestFS), [ "a", "b", "corner", "ring", "span" ], [ "rot", "proj", "viewport", "thickness", "minPixel", "maxPixel", "tileRel", "base", "keep", "color", "mid" ]);
 
 const nestBuffers = gridSizes.map(() => ({
   line: gl.createBuffer(),
@@ -5231,19 +5234,19 @@ function buildNest(i, n) {
   g.origin = world([ (c[0] + .5) * step, c[1] * step, zc(c[2] + .5) ]);
   const v = [], P = (x, y, z) => sub(world([ x * step, y * step, zc(z) ]), g.origin);
   const ring = (x, y, z) => x < lo[0] || x > hi[0] || y < lo[1] || y > hi[1] || z < lo[2] || z > hi[2] ? Infinity : Math.max(Math.abs(x - c[0]), Math.abs(y - c[1]), Math.abs(z - c[2]));
-  const emit = (A, B, rg) => {
-    if (gridInstancing) v.push(...A, ...B, rg); else for (const k of corners) v.push(...A, ...B, ...k, rg);
+  const emit = (A, B, rg, t0 = 0, t1 = 1) => {
+    if (gridInstancing) v.push(...A, ...B, rg, t0, t1); else for (const k of corners) v.push(...A, ...B, ...k, rg, t0, t1);
   };
   // Each edge is shared by four cells; it takes the strongest (lowest) ring among them.
   const seg = Math.max(1, Math.min(256, Math.ceil(step / R / .002)));
   for (let Y = lo[1]; Y <= hi[1] + 1; Y++) {
     for (let Z = lo[2]; Z <= hi[2] + 1; Z++) for (let x = lo[0]; x <= hi[0]; x++) {
       const rg = Math.min(ring(x, Y - 1, Z - 1), ring(x, Y, Z - 1), ring(x, Y - 1, Z), ring(x, Y, Z));
-      if (rg < Infinity) for (let k = 0; k < seg; k++) emit(P(x + k / seg, Y, Z), P(x + (k + 1) / seg, Y, Z), rg);
+      if (rg < Infinity) for (let k = 0; k < seg; k++) emit(P(x + k / seg, Y, Z), P(x + (k + 1) / seg, Y, Z), rg, k / seg, (k + 1) / seg);
     }
     for (let X = lo[0]; X <= hi[0] + 1; X++) for (let z = lo[2]; z <= hi[2]; z++) {
       const rg = Math.min(ring(X - 1, Y - 1, z), ring(X, Y - 1, z), ring(X - 1, Y, z), ring(X, Y, z));
-      if (rg < Infinity) for (let k = 0; k < seg; k++) emit(P(X, Y, z + k / seg), P(X, Y, z + (k + 1) / seg), rg);
+      if (rg < Infinity) for (let k = 0; k < seg; k++) emit(P(X, Y, z + k / seg), P(X, Y, z + (k + 1) / seg), rg, k / seg, (k + 1) / seg);
     }
   }
   for (let X = lo[0]; X <= hi[0] + 1; X++) for (let Z = lo[2]; Z <= hi[2] + 1; Z++) for (let y = lo[1]; y <= hi[1]; y++) {
@@ -5252,7 +5255,7 @@ function buildNest(i, n) {
   }
   gl.bindBuffer(gl.ARRAY_BUFFER, g.line);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.DYNAMIC_DRAW);
-  g.count = gridInstancing ? v.length / 7 * 6 : v.length / 9;
+  g.count = gridInstancing ? v.length / 9 * 6 : v.length / 11;
   return g;
 }
 
@@ -5301,17 +5304,18 @@ function drawNest(nest, p, eye, rot, proj, w, h) {
     gl.uniform1f(np.u.base, n.base);
     gl.uniform1f(np.u.keep, n.keep);
     gl.uniform3fv(np.u.color, gridColor(i));
+    gl.uniform1f(np.u.mid, cfg.gridRankMid[i]);
     gl.bindBuffer(gl.ARRAY_BUFFER, g.line);
     if (gridInstancing) {
-      const attrs = [ [ "a", 3, 0 ], [ "b", 3, 12 ], [ "ring", 1, 24 ] ];
-      bindAttrs(np, attrs, 28);
+      const attrs = [ [ "a", 3, 0 ], [ "b", 3, 12 ], [ "ring", 1, 24 ], [ "span", 2, 28 ] ];
+      bindAttrs(np, attrs, 36);
       for (const [ name ] of attrs) gridInstancing.vertexAttribDivisorANGLE(np.a[name], 1);
       gl.bindBuffer(gl.ARRAY_BUFFER, gridCornerBuffer);
       bindAttrs(np, [ [ "corner", 2, 0 ] ], 8);
       gridInstancing.drawArraysInstancedANGLE(gl.TRIANGLES, 0, 6, g.count / 6);
       for (const [ name ] of attrs) gridInstancing.vertexAttribDivisorANGLE(np.a[name], 0);
     } else {
-      bindAttrs(np, [ [ "a", 3, 0 ], [ "b", 3, 12 ], [ "corner", 2, 24 ], [ "ring", 1, 32 ] ], 36);
+      bindAttrs(np, [ [ "a", 3, 0 ], [ "b", 3, 12 ], [ "corner", 2, 24 ], [ "ring", 1, 32 ], [ "span", 2, 36 ] ], 44);
       gl.drawArrays(gl.TRIANGLES, 0, g.count);
     }
     unbindAttrs(np);
@@ -7122,7 +7126,7 @@ function buildSettings() {
   });
   applyGridColumns();
   buttons(global, [ [ 0, "Restore default colours" ], [ 1, "Reset all grid settings" ] ], v => {
-    const keys = v ? [ "gridHex", "gridRankEnabled", "gridRankRadius", "gridRankAlpha", "gridRankFalloff", "gridRankWidth", "gridRankLabels", "labelOpacityMultiplier", "labelMaxPixels", "gridSurfaceLines", "labels", "grid" ] : [ "gridHex" ];
+    const keys = v ? [ "gridHex", "gridRankEnabled", "gridRankRadius", "gridRankAlpha", "gridRankFalloff", "gridRankMid", "gridRankWidth", "gridRankLabels", "labelOpacityMultiplier", "labelMaxPixels", "gridSurfaceLines", "labels", "grid" ] : [ "gridHex" ];
     for (const k of keys) cfg[k] = JSON.parse(JSON.stringify(defaults[k]));
     resetGridBuffers();
     buildSettings();
@@ -7258,6 +7262,7 @@ function buildSettings() {
     }, percentText);
     f.appendChild(rings);
     refreshRings();
+    range(f, "Line middle opacity", 0, 1, .01, () => cfg.gridRankMid[i], v => cfg.gridRankMid[i] = v, v => Math.round(v * 100) + "% of corner");
     range(f, "Line width", .5, 12, .5, () => cfg.gridRankWidth[i], v => cfg.gridRankWidth[i] = v, v => v + " px");
     check(f, "Height labels", () => !!cfg.gridRankLabels[i], v => cfg.gridRankLabels[i] = v);
     if (gridSizes[i] / radius() > Math.PI / 2) small(f, "Larger than this planet, so it is not drawn.");

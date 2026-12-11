@@ -168,6 +168,7 @@ export const defaults = {
   "gridRankFalloff": [ .5, .5, .5, .5, .5, .5, .5, .5 ],
   "gridRankWidth": [ 1.5, 2, 3, 4.5, 4.5, 4.5, 4.5, 4.5 ],
   "gridRankLabels": [ true, true, true, true, true, true, true, true ],
+  "gridRankMid": [ 0, 0, 0, 0, 0, 0, 0, 0 ],
   "trail": true,
   "trailSeconds": 30,
   "trailOpacity": .6,
