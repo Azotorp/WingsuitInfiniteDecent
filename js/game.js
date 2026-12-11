@@ -2087,7 +2087,9 @@ function controlAttitude(p,dt,turn,dive,powered=false,braking=false){
   // Negative c.roll (right input) banks right.
   const pitchTorque=effort*(2.4*c.pitch+pitchRecovery)+act*2.3*c.pitch;
   const rollTorque=effort*(3*c.roll+bankRecovery)+act*2.7*c.roll;
-  const yawTorque=effort*(1.8*beta+.18*c.roll);
+  // Rudder buttons yaw the live pilot (orbit cruise reads them separately).
+  const rudder=p===player&&!orbitCruise?rudderTouch:0;
+  const yawTorque=effort*(1.8*beta+.18*c.roll-2.4*rudder)-act*1.2*rudder;
   const integrate=(rate,torque,damping,cap)=>{const decay=Math.exp(-damping*dt);return clamp(rate*decay+torque*(1-decay)/damping,-cap,cap);};
   const damping=.12+pressure*2.1+act*1.8;
   c.pitchRate=integrate(c.pitchRate,pitchTorque,damping,1.6);
@@ -2214,7 +2216,7 @@ function orbitCruiseStep(p,dt){
 function bindOrbitRudder(id,sign){
   const b=$(id);let pointer=null;
   const release=()=>{pointer=null;if(rudderTouch===sign)rudderTouch=0;b.setAttribute("aria-pressed","false");};
-  b.onpointerdown=e=>{if(!active||!orbitCruise)return;e.preventDefault();pointer=e.pointerId;b.setPointerCapture(pointer);rudderTouch=sign;b.setAttribute("aria-pressed","true");};
+  b.onpointerdown=e=>{if(!active||!launched||crashed||!player||player.grounded)return;e.preventDefault();pointer=e.pointerId;b.setPointerCapture(pointer);rudderTouch=sign;b.setAttribute("aria-pressed","true");};
   b.onpointerup=b.onpointercancel=b.onlostpointercapture=e=>{if(e.pointerId===pointer)release();};
   stickResets.push(release);
 }
@@ -5723,6 +5725,23 @@ function predictFlight(p, powered, braking = false, controls = flightControls(),
   };
 }
 
+// In orbit cruise you hold altitude along a great circle, so forecast that:
+// one lap around the planet from where you are, in the direction you move.
+function predictCruise(p) {
+  const pos = world([ p.x, p.y, p.z ]), u = norm(pos), B = basis(p.x, p.z), v = global(p.vel, B), Rr = radius() + p.y, speed = Math.max(1, p.speed || Math.hypot(...p.vel));
+  let t = sub(v, mul(u, dot(v, u)));
+  if (Math.hypot(...t) < 1e-6) t = global(bodyFrame(p).f, B), t = sub(t, mul(u, dot(t, u)));
+  t = norm(t);
+  const sweep = Math.PI * 2 * .985, n = 1440, points = [], times = [], speeds = [];
+  for (let i = 0; i <= n; i++) {
+    const a = sweep * i / n;
+    points.push(mul(orbitPathPoint(u, t, a), Rr));
+    times.push(a * Rr / speed);
+    speeds.push(speed);
+  }
+  return { points: points, speeds: speeds, times: times, hit: null, seconds: times.at(-1), distance: sweep * Rr, collisionChecks: 0, complete: true };
+}
+
 function refreshPrediction(p) {
   if (!cfg.prediction || !launched || crashed || p.grounded) {
     prediction = {
@@ -5742,7 +5761,7 @@ function refreshPrediction(p) {
   pathStamp = now;
   pathKey = key;
   let started = performance.now();
-  prediction = orbitLock ? predictOrbit(orbitLock) : predictFlight(p, powered, braking, controls);
+  prediction = orbitLock ? predictOrbit(orbitLock) : orbitCruise ? predictCruise(p) : predictFlight(p, powered, braking, controls);
   pathComputeMs = mix(pathComputeMs, performance.now() - started, .25);
   pathRefreshCount++;
   prediction.posture = posture;
@@ -5752,7 +5771,7 @@ function refreshPrediction(p) {
   prediction.powered = powered;
   prediction.braking = braking;
   prediction.flightTime = p.flightTime || 0;
-  prediction.orbit = !!orbitLock;
+  prediction.orbit = !!(orbitLock || orbitCruise);
   prediction.tapeStation = Math.max(0, p.distance - tapeRunStart);
   prediction.tapeDistance = p.distance;
   prediction.tapeSegments = tapeSegments(prediction.points, prediction.times);
@@ -6427,7 +6446,7 @@ function render(dt = 0) {
   $("orbitCruiseToggle").setAttribute("aria-pressed",String(!!orbitCruise));
   $("orbitAvoidToggle").hidden=p.grounded;
   $("orbitAvoidToggle").setAttribute("aria-pressed",String(orbitAvoid));
-  $("rudderLeft").hidden=$("rudderRight").hidden=!orbitCruise;
+  $("rudderLeft").hidden=$("rudderRight").hidden=!launched||crashed||p.grounded;
   $("boost").disabled=!!orbitCruise;$("mobileBrake").disabled=!!orbitCruise;
   status.textContent=orbitCruise?"ORBIT "+orbitCruise.multiplier+"× · "+fmt(p.speed*3.6)+" km/h · "+(orbitAvoid?"AUTO AVOID ON":"AUTO AVOID OFF"):orbitLock? "ORBIT LOCKED · " + formatDistance(orbitLock.alt) + " · " + fmt(p.speed * 3.6) + " km/h" + (orbitLock.alt <= cfg.maxHeight + 1.1 ? " · TERRAIN POSSIBLE" : "") : orbitNotice;
   syncThrottle();
@@ -6441,7 +6460,7 @@ function updateZoom(dt, held) {
   return Math.pow(10, smooth(zoomPhase));
 }
 
-function syncMenuUI(){const open=!active||settingsOpen||loadingGame;if(open&&!$("orbitSpeedMenu").hidden)setOrbitMenu(false);
+function syncMenuUI(){document.body.classList.toggle("sticks-swapped",!!cfg.swapSticks);const open=!active||settingsOpen||loadingGame;if(open&&!$("orbitSpeedMenu").hidden)setOrbitMenu(false);
   document.body.classList.toggle("game-menu", open);
   document.documentElement.classList.toggle("game-menu", open);
   $("pause").hidden=!launched;
@@ -7375,6 +7394,7 @@ function buildSettings() {
   select(ground, "Crash respawn", [ [ "summit", "Summit" ], [ "nearby", "Last safe ground" ] ], () => cfg.crashMode, v => cfg.crashMode = v);
   check(ground, "Random seed on restart", () => cfg.randomOnRestart, v => cfg.randomOnRestart = v);
   check(ground, "Floating touch joysticks", () => cfg.floatingSticks, v => cfg.floatingSticks = v);
+  check(ground, "Swap thumbsticks (movement left, camera right)", () => cfg.swapSticks, v => cfg.swapSticks = v);
   small(ground, "Recoverable impacts stay at the collision location. Moderate steep slopes slide downhill; extreme landing slopes restart at the summit. Walking off a cliff still enters flight. Sea level is a walkable surface for this sandbox. Full movement input gradually accelerates to peak running speed. Half analog deflection targets walking pace. Shift / RUN toggles extra acceleration, not a higher speed cap. Turning sprint off does not reduce achieved speed. Space / Jump with no forward or backward input is vertical. Moving jumps remain upright on safe terrain; forward jumps into a dangerous drop immediately unfold the suit. Neutral airborne controls hold body orientation; gravity and aerodynamics still change the flight path. Release Space / Jump before pressing again for boost. Sprint resets on takeoff or restart.");
   let streaming = field("Terrain streaming");
   range(streaming, "Generation workers (0 = automatic)", 0, 6, 1, () => cfg.terrainWorkerCount, v => cfg.terrainWorkerCount = v, v => v === 0 ? "Auto" : v + " workers");

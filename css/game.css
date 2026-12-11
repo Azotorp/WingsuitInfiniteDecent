@@ -261,3 +261,4 @@ html.game-menu,body.game-menu{touch-action:pan-y}
  #orbitSelector #orbitSpeedMenu{max-height:max(45px,min(42dvh,calc(100dvh - var(--action-base) - 3 * var(--action-size) - 34px)));width:66px}
 }
 .fpsCounter{font:600 11px/1.3 ui-monospace,SFMono-Regular,Consolas,monospace;margin-top:3px;opacity:.92;font-variant-numeric:tabular-nums;white-space:nowrap}.fpsCounter[hidden]{display:none}
+body.sticks-swapped #camStick{left:auto;right:max(14px,env(safe-area-inset-right))}body.sticks-swapped #flightStick{right:auto;left:max(14px,env(safe-area-inset-left))}

@@ -107,6 +107,7 @@ export const defaults = {
   "jumpSpeed": 5,
   "crashMode": "summit",
   "floatingSticks": false,
+  "swapSticks": false,
   "randomOnRestart": false,
   "gridMode": "smart",
   "gridHex": [ "#ffffff", "#1eff44", "#0070ff", "#a335ee", "#ff8000", "#e268a8", "#e5cc80", "#00ccff" ],
