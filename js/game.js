@@ -581,24 +581,45 @@ function terrainScaleEff() {
   return Math.max(.1, Math.min(cfg.terrainScale * terrainWidthScale(), radius() * .35));
 }
 
-// The seeded spot of the world's highest massif: of 256 seeded spots away
-// from the poles, the inland one lying on a major mountain belt in its
-// tallest stretch. Cached per world.
+// The seeded spot of the world's highest massif: the highest point of the
+// mountain belts (without the massif) found inland: 1024 seeded spots away
+// from the poles, the best six refined by hill climbing. Cached per world.
 var peakCacheKey = [], peakCacheDir = null;
 function peakDirection() {
   const k = peakCacheKey;
-  if (peakCacheDir && k[0] === cfg.seed && k[1] === radius() && k[2] === cfg.terrainScale && k[3] === cfg.landBias && k[4] === cfg.coastDetail && k[5] === cfg.coastOctaves && k[6] === cfg.coastPersistence && k[7] === cfg.coastLacunarity && k[8] === cfg.maxHeight && k[9] === cfg.terrainAutoWidth) return peakCacheDir;
-  const key = [ cfg.seed, radius(), cfg.terrainScale, cfg.landBias, cfg.coastDetail, cfg.coastOctaves, cfg.coastPersistence, cfg.coastLacunarity, cfg.maxHeight, cfg.terrainAutoWidth ];
-  const R = radius(), majorW = Math.min(R * .5, 3e6 * terrainWidthScale());
-  let best = null, score = -Infinity;
-  for (let i = 0; i < 256; i++) {
+  if (peakCacheDir && k[0] === cfg.seed && k[1] === radius() && k[2] === cfg.terrainScale && k[3] === cfg.landBias && k[4] === cfg.coastDetail && k[5] === cfg.coastOctaves && k[6] === cfg.coastPersistence && k[7] === cfg.coastLacunarity && k[8] === cfg.maxHeight && k[9] === cfg.terrainAutoWidth && k[10] === cfg.terrainWarp) return peakCacheDir;
+  const key = [ cfg.seed, radius(), cfg.terrainScale, cfg.landBias, cfg.coastDetail, cfg.coastOctaves, cfg.coastPersistence, cfg.coastLacunarity, cfg.maxHeight, cfg.terrainAutoWidth, cfg.terrainWarp ];
+  const R = radius(), out = [ 0, 0, 0 ];
+  // Inland by a margin, then as high as possible.
+  const score = d => {
+    const c = continentalField(d, R * .02);
+    return (c > .3 ? 2 : -2) + Math.min(c, .6) * .5 + mountainMacro(d, out, true)[0] * 4;
+  };
+  // Seeded spots, then a hill climb from the best few.
+  const starts = [];
+  for (let i = 0; i < 1024; i++) {
     const lon = hash3(911 + i, 17, 3) / 4294967296 * Math.PI * 2, lat = (hash3(37, 911 + i, 5) / 4294967296 * 2 - 1) * .85, d = [ Math.sin(lon) * Math.cos(lat), Math.sin(lat), Math.cos(lon) * Math.cos(lat) ];
-    // Coarse continental field only (fine coastline detail is irrelevant here).
-    const c = continentalField(d, R * .02), onBelt = 1 - clamp(Math.abs(geoNoise(d, majorW, 2)) / .12, 0, 1), tall = clamp(geoNoise(d, majorW * .35, 8) * .8 + .5, 0, 1);
-    const sc = (c > .25 ? 2 : -2) + Math.min(c, .7) + 1.5 * onBelt + tall;
-    if (sc > score) {
-      score = sc;
-      best = d;
+    starts.push({ d, s: score(d) });
+  }
+  starts.sort((a, b) => b.s - a.s);
+  let best = starts[0].d, top = starts[0].s;
+  for (let n = 0; n < 6; n++) {
+    let at = starts[n].d, here = starts[n].s;
+    for (let step = Math.min(R * .1, terrainScaleEff() * 40), guard = 0; step > terrainScaleEff() * .3 && guard < 60; guard++) {
+      const ax = Math.abs(at[1]) < .9 ? [ 0, 1, 0 ] : [ 1, 0, 0 ], t1 = norm(cross(at, ax)), t2 = cross(at, t1);
+      let moved = null;
+      for (let a = 0; a < 8; a++) {
+        const c = Math.cos(a * Math.PI / 4) * step / R, s = Math.sin(a * Math.PI / 4) * step / R, d = norm([ at[0] + t1[0] * c + t2[0] * s, at[1] + t1[1] * c + t2[1] * s, at[2] + t1[2] * c + t2[2] * s ]), sc = score(d);
+        if (sc > here) {
+          here = sc;
+          moved = d;
+        }
+      }
+      if (moved) at = moved; else step *= .5;
+    }
+    if (here > top) {
+      top = here;
+      best = at;
     }
   }
   peakCacheKey = key;
@@ -606,47 +627,225 @@ function peakDirection() {
   return best;
 }
 
-// Radius of the highest massif's base: about 6x its height, like the
-// Himalayan giants' average flank slopes.
+// Radius of the highest massif's base: about 8x its height.
 function peakMassifRadius() {
-  return Math.min(radius() * .3, Math.max(terrainScaleEff() * 4, Math.max(1, cfg.maxHeight) * 6));
+  return Math.min(radius() * .3, Math.max(terrainScaleEff() * 5, Math.max(1, cfg.maxHeight) * 8));
 }
 
-// Ridged, erosion-damped mountains: each octave's contribution shrinks where
-// the slopes accumulated so far are steep, leaving smooth valley floors and
-// sharp, detailed ridges - the look of eroded terrain.
-function erodedRidges(wd, scale, spacing, octaves) {
-  const R = radius(), erosion = cfg.erosion ?? 1;
-  let sum = 0, total = 0, amp = 1, f = scale * 1.65, weight = 1, sx = 0, sy = 0, sz = 0;
-  for (let i = 0; i < octaves; i++) {
-    const gate = geoBand(f, spacing);
-    total += amp;
-    if (gate > 0) {
-      const k = R / Math.max(.02, f), o = 10 + i, n = perlin3d(wd[0] * k + 13.71 + o * 19.19, wd[1] * k - 28.13 + o * 7.37, wd[2] * k + 41.91 - o * 11.53);
-      const a = Math.abs(n[0]) * 1.65, r0 = Math.max(0, 1 - roundedRidgeAbs(n[0] * 1.65, f)), r = r0 * r0;
-      // Derivative of the ridge, projected onto the sphere's surface.
-      const dr = a < 1 ? -2 * r0 * 1.65 * Math.sign(n[0]) : 0;
-      let gx = n[1] * dr, gy = n[2] * dr, gz = n[3] * dr;
-      const radialPart = gx * wd[0] + gy * wd[1] + gz * wd[2];
-      gx -= radialPart * wd[0];
-      gy -= radialPart * wd[1];
-      gz -= radialPart * wd[2];
-      sum += amp * gate * (r - .42) * weight / (1 + erosion * .35 * (sx * sx + sy * sy + sz * sz));
-      sx += gx * amp * gate;
-      sy += gy * amp * gate;
-      sz += gz * amp * gate;
-      weight = mix(.4, 1, clamp(r * 1.4, 0, 1));
-    }
-    f /= cfg.lacunarity;
-    amp *= cfg.persistence;
+// Large-scale mountain mass (normalized height) before gully erosion: long
+// belts with a high core range, a plateau on one side (like Tibet behind the
+// Himalaya) and stepped mid-hills and foothills down to plains on the other,
+// rolling uplands elsewhere, and the world's highest massif. Regional
+// character varies along each belt. Writes [height, plateau, style] into out.
+// With reuse, the slowly varying regional terms of the previous call are
+// reused (for slope samples a few hundred metres away).
+const macroOut = [ 0, 0, 0 ], macroSlow = [ 0, 0, 0, 0, 0 ];
+function mountainMacro(d, out = macroOut, bare = false, reuse = false) {
+  const R = radius(), scale = terrainScaleEff(), warp = cfg.terrainWarp, ws = terrainWidthScale();
+  const P = bare ? d : peakDirection(), Wp = peakMassifRadius(), pd = bare ? Infinity : R * Math.hypot(d[0] - P[0], d[1] - P[1], d[2] - P[2]);
+  // An irregular outline, not a circle.
+  const S = macroSlow;
+  if (!reuse) S[4] = pd < Wp * 1.5 ? geoNoise(d, Wp * .7, 67) : 0;
+  const massif = pd < Wp * 1.5 ? 1 - smooth(clamp(pd / (Wp * (1 + .45 * S[4])), 0, 1)) : 0;
+  // Domain warp bends belts and ranges into irregular curves.
+  const wamp = warp * scale * .55 / R, wavelength = scale * 3.4, wd = norm([ d[0] + wamp * geoNoise(d, wavelength, 4), d[1] + wamp * geoNoise(d, wavelength, 5), d[2] + wamp * geoNoise(d, wavelength, 6) ]);
+  // Major belts lie along the zero lines of continental-scale noise; "across"
+  // is the signed distance (metres) from the belt's axis.
+  const majorW = Math.min(R * .5, 3e6 * ws), mk = R / majorW, nd = perlin3d(wd[0] * mk + 13.71 + 2 * 19.19, wd[1] * mk - 28.13 + 2 * 7.37, wd[2] * mk + 41.91 - 2 * 11.53), n1 = nd[0];
+  const gr = nd[1] * wd[0] + nd[2] * wd[1] + nd[3] * wd[2], gt = Math.hypot(nd[1] - gr * wd[0], nd[2] - gr * wd[1], nd[3] - gr * wd[2]), across = n1 / Math.max(.05, gt) * majorW;
+  // Regional character along the belt: width, plateau, foothill reach and height (heavy-tailed: few giants).
+  if (!reuse) {
+    S[0] = geoNoise(d, majorW * .22, 61);
+    S[1] = smooth(clamp(.55 + .9 * geoNoise(d, majorW * .3, 62), 0, 1));
+    S[2] = smooth(clamp(geoNoise(d, majorW * .35, 8) * .8 + .5, 0, 1));
+    S[3] = .04 * smooth(clamp((geoNoise(d, scale * 3.3, 9) + .3) / .9, 0, 1));
   }
-  return sum / Math.max(total, .01);
+  const style = S[0], plat = S[1], u = S[2];
+  const s0 = .3 + .7 * Math.pow(u, 1.6), sm = 1.12 * massif - s0, strength = s0 + .5 * (sm + Math.sqrt(sm * sm + .0025));
+  const coreW = scale * 4 * (1 + .45 * style) * (1 + 1.5 * massif), x = Math.abs(across);
+  // Parallel ranges: noise stretched along the belt, short across it, so ranges
+  // run with the belt but wander, split and end irregularly.
+  const ka = R / (scale * 9), ks = 1 / (scale * 2.4), rn = perlin3(wd[0] * ka + across * ks + 3.1, wd[1] * ka - 7.7, wd[2] * ka + 5.3), crest = Math.exp(-4 * rn * rn);
+  let belt, plateau = 0;
+  if (across >= 0) {
+    // Plateau side: the core range, then a high plateau with low ranges and basins.
+    const leave = smooth(clamp((x - coreW * .45) / (coreW * .9), 0, 1)), reach = coreW * (3 + 10 * plat), end = 1 - smooth(clamp((x - reach) / (coreW * 3), 0, 1));
+    plateau = leave * end * plat;
+    belt = mix(.62 + .38 * crest, (.5 + .1 * crest) * plat, leave) * end;
+  } else {
+    // Foothill side: steps down through broad mid-hills, a last low ridge and then plains.
+    const hillsW = coreW * (1.2 + .8 * plat), a = smooth(clamp((x - coreW * .35) / (coreW * .9), 0, 1)), b = smooth(clamp((x - coreW * .4 - hillsW) / (coreW * .7), 0, 1)), c = smooth(clamp((x - coreW * .9 - hillsW * 1.4) / (coreW * .5), 0, 1));
+    belt = mix(.62 + .38 * crest, (.24 + .14 * crest) * (1 - b) + b * .07 * (1 - c) * (.5 + crest), a);
+  }
+  belt *= strength;
+  // Uplands and minor ranges inland, away from the belts.
+  const up = geoNoise(wd, scale * 14, 63) + .5 * geoNoise(wd, scale * 5.5, 64), uplands = .24 * Math.pow(smooth(clamp(up * 1.3 + .05, 0, 1)), 1.3) * (.6 + .4 * crest);
+  // Individual mountains and massifs within the ranges, tens of km across.
+  const pk = geoNoise(wd, scale * 3.2, 65) + .55 * geoNoise(wd, scale * 1.5, 66);
+  // Everything here is smooth (no max/abs kinks): kinks would crease the gullies.
+  const m = belt - uplands, top = .5 * (belt + uplands + Math.sqrt(m * m + .0004));
+  out[0] = .02 + S[3] + top * (.78 + .34 * pk) + .04 * massif * massif;
+  out[1] = plateau;
+  out[2] = style;
+  return out;
+}
+
+// One octave of gully stripes. On a jittered grid (cells 0.7 of the stripe
+// wavelength) every cell carries a wave running along the slope; the waves
+// are blended as phasors and the blend re-normalized, so stripes stay crisp
+// where neighbouring cells disagree. (u, v): position in stripe wavelengths;
+// (ax, ay): unit vector across the slope. Writes [cos, sin, d cos/du, d cos/dv,
+// d sin/du, d sin/dv] into out.
+// Technique: Clay John's "Eroded Terrain Noise", with the phasor
+// normalization and slope masks of Rune Skovbo Johansen's erosion filter.
+const gullyOut = [ 0, 0, 0, 0, 0, 0 ];
+function gullyWave(u, v, ax, ay, salt, out = gullyOut) {
+  const cu = u / .7, cv = v / .7, iu = Math.floor(cu), iv = Math.floor(cv), fu = cu - iu, fv = cv - iv, k = 4.39822971502571;
+  // Blended phasor Z = sum(w e^(i ph)) and its derivatives (cell units); W = sum(w).
+  let zr = 0, zi = 0, wt = 0, zru = 0, zrv = 0, ziu = 0, ziv = 0, wu = 0, wv = 0;
+  for (let j = -1; j <= 2; j++) for (let i = -1; i <= 2; i++) {
+    // Grid points jittered by up to half a cell, weights reaching zero at 1.5
+    // cells: points outside this 4x4 block never contribute, so no seams.
+    const h = hash3(iu + i, iv + j, salt), pu = fu - i - ((h & 65535) / 65535 - .5), pv = fv - j - ((h >>> 16) / 65535 - .5), q = 1 - (pu * pu + pv * pv) / 2.25;
+    if (q <= 0) continue;
+    const w = q * q * q, dw = -3 * q * q * 2 / 2.25, ph = (pu * ax + pv * ay) * k + 1.5707963267948966, c = Math.cos(ph), sn = Math.sin(ph);
+    zr += c * w;
+    zi += sn * w;
+    wt += w;
+    // d(w e^(i ph)) = dw e^(i ph) + i w e^(i ph) dph, with dph = k (ax, ay).
+    zru += c * dw * pu - sn * w * k * ax;
+    zrv += c * dw * pv - sn * w * k * ay;
+    ziu += sn * dw * pu + c * w * k * ax;
+    ziv += sn * dw * pv + c * w * k * ay;
+    wu += dw * pu;
+    wv += dw * pv;
+  }
+  wt = Math.max(wt, 1e-12);
+  // Normalize by W, then re-normalize the magnitude (floored at one half).
+  const nr = zr / wt, ni = zi / wt, nru = (zru - nr * wu) / wt, nrv = (zrv - nr * wv) / wt, niu = (ziu - ni * wu) / wt, niv = (ziv - ni * wv) / wt, m2 = nr * nr + ni * ni, m = Math.sqrt(m2);
+  if (m > .5) {
+    out[0] = nr / m;
+    out[1] = ni / m;
+    // d cos(arg) = -sin(arg) d(arg), d(arg) = (nr dni - ni dnr) / m^2.
+    const au = (nr * niu - ni * nru) / m2 / .7, av = (nr * niv - ni * nrv) / m2 / .7;
+    out[2] = -out[1] * au;
+    out[3] = -out[1] * av;
+    out[4] = out[0] * au;
+    out[5] = out[0] * av;
+  } else {
+    out[0] = nr * 2;
+    out[1] = ni * 2;
+    out[2] = nru * 2 / .7;
+    out[3] = nrv * 2 / .7;
+    out[4] = niu * 2 / .7;
+    out[5] = niv * 2 / .7;
+  }
+  return out;
+}
+
+function easeOutSq(t) {
+  const v = 1 - clamp(t, 0, 1);
+  return 1 - v * v;
+}
+
+function smoothStartRamp(t, r) {
+  return t >= r ? t - .5 * r : .5 * t * t / Math.max(r, 1e-9);
+}
+
+// Branching gullies carved into the macro slope (gx, gy, gz: normalized height
+// per metre, tangent to the sphere). Each octave runs down the slope including
+// the walls of the gullies already laid, so smaller gullies branch off larger
+// ones. Later octaves only appear on gully walls, never on crests or valley
+// floors, which keeps ridges sharp and floors clean. Gully walls reach about
+// 35 degrees, but no deeper than about a third of the local relief (metres),
+// so low hills only get the smaller gullies. Projected from the cube axes and
+// blended. The slope the gullies add (normalized height per metre, tangent) is
+// left in gullyGrad, so a finer pass can follow the carved terrain.
+const gullyGrad = [ 0, 0, 0 ];
+function gullyErosion(d, gx, gy, gz, relief, wave, spacing, octaves) {
+  const R = radius(), H = Math.max(1, cfg.maxHeight), k0 = cfg.erosion ?? 1, cap = .35 * relief, G = gullyGrad;
+  G[0] = G[1] = G[2] = 0;
+  if (k0 <= 0 || cap < .5 || geoBand(wave, spacing) <= 0) return 0;
+  let w0 = d[0] ** 16, w1 = d[1] ** 16, w2 = d[2] ** 16, ws = w0 + w1 + w2;
+  // Plane weights fall to exactly zero, so skipping a plane leaves no seam;
+  // mostly a single plane is evaluated.
+  w0 = Math.max(0, w0 / ws - .08);
+  w1 = Math.max(0, w1 / ws - .08);
+  w2 = Math.max(0, w2 / ws - .08);
+  ws = w0 + w1 + w2;
+  let total = 0;
+  for (let k = 0; k < 3; k++) {
+    const w = (k === 0 ? w0 : k === 1 ? w1 : w2) / ws;
+    if (w <= 0) continue;
+    // Plane coordinates (metres), and the macro slope with respect to them
+    // (metres per metre): moving within the plane also moves along its axis.
+    const du0 = k === 0 ? d[1] : k === 1 ? d[2] : d[0], dv0 = k === 0 ? d[2] : k === 1 ? d[0] : d[1], dn = k === 0 ? d[0] : k === 1 ? d[1] : d[2];
+    const gu0 = k === 0 ? gy : k === 1 ? gz : gx, gv0 = k === 0 ? gz : k === 1 ? gx : gy, gn = k === 0 ? gx : k === 1 ? gy : gz;
+    const pu = du0 * R, pv = dv0 * R, su = (gu0 - gn * du0 / dn) * H, sv = (gv0 - gn * dv0 / dn) * H, sl = Math.hypot(su, sv);
+    if (sl < 1e-9) continue;
+    let mask = Math.max(easeOutSq(smoothStartRamp(sl * 12, 1.2)), .9 * smooth(clamp(relief / 2500, 0, 1)) * smooth(clamp(sl / .04, 0, 1))), du = su / sl * .7, dv = sv / sl * .7, fadeTo = 0, fu = 0, fv = 0, mu = 0, mv = 0, round = 1, h = 0, hu = 0, hv = 0, lambda = wave;
+    for (let i = 0; i < octaves; i++) {
+      const gate = geoBand(lambda, spacing);
+      if (gate <= 0) break;
+      // Walls of about 35 degrees, but never deeper than the local relief allows
+      // (wavelengths stay fixed: varying them would bend stripes into rings).
+      const amp = k0 * Math.min(.1 * lambda, cap);
+      if (mask < 1e-4) {
+        // Fully masked: this and every later octave just hold the value reached.
+        h += fadeTo * amp * gate;
+        hu += fu * amp * gate;
+        hv += fv * amp * gate;
+      } else {
+        const dl = Math.max(1e-9, Math.hypot(du, dv)), ax = -dv / dl, ay = du / dl, g = gullyWave(pu / lambda, pv / lambda, ax, ay, 7919 * k + 31 * i + 101), c = g[0], s = g[1];
+        // Steer later octaves down the walls of this one (smoothly across the crest and floor).
+        const wall = -s / Math.sqrt(s * s + .0025) * amp * 6.283185307179586 / lambda;
+        du += wall * ax;
+        dv += wall * ay;
+        // The value and its slope blend from the held value toward this octave's wave.
+        const v = mix(fadeTo, c, mask);
+        fu = mix(fu, g[2] / lambda, mask) + (c - fadeTo) * mu;
+        fv = mix(fv, g[3] / lambda, mask) + (c - fadeTo) * mv;
+        h += v * amp * gate;
+        hu += fu * amp * gate;
+        hv += fv * amp * gate;
+        fadeTo = v;
+        const r = mix(0, .1, clamp(c + .5, 0, 1)) * round;
+        // The next mask, and its slope (for the gradient left in gullyGrad).
+        const mc = clamp(mask, 0, 1), pm = 1 - Math.pow(1 - mc, 1.5), dpm = 1.5 * Math.sqrt(1 - mc), t = smoothStartRamp(Math.abs(s) * 1.25, r * 1.25), e = easeOutSq(t);
+        const de = t < 1 ? 2 * (1 - t) * 1.25 * (Math.abs(s) * 1.25 >= r * 1.25 ? 1 : Math.abs(s) * 1.25 / Math.max(r * 1.25, 1e-9)) * Math.sign(s) / lambda : 0;
+        mu = dpm * mu * e + pm * de * g[4];
+        mv = dpm * mv * e + pm * de * g[5];
+        mask = pm * e;
+      }
+      round *= 2;
+      lambda *= .5;
+    }
+    total += w * h;
+    // Back to a tangent vector: the in-plane slope plus the matching change along the axis.
+    const gnn = -(hu * du0 + hv * dv0) * dn, f = w / H;
+    if (k === 0) {
+      G[0] += gnn * f;
+      G[1] += (hu + gnn * du0 / dn) * f;
+      G[2] += (hv + gnn * dv0 / dn) * f;
+    } else if (k === 1) {
+      G[1] += gnn * f;
+      G[2] += (hu + gnn * du0 / dn) * f;
+      G[0] += (hv + gnn * dv0 / dn) * f;
+    } else {
+      G[2] += gnn * f;
+      G[0] += (hu + gnn * du0 / dn) * f;
+      G[1] += (hv + gnn * dv0 / dn) * f;
+    }
+  }
+  return total / H;
 }
 
 // Continuous spherical heightfield. All wavelengths are physical metres (scaled on miniature planets).
 // Sample on the unit sphere, rather than a longitude/latitude image, to avoid pole and face seams.
 
 let summitKey = "", summitLocation = null, terrainReference = 1, summitCrowns = [];
+// Rain shadow (0-1) of the last rawTerrain sample: high plateaus behind the ranges are dry.
+var terrainDry = 0;
 
 function geoNoise(d, w, offset = 0) {
   let k = radius() / Math.max(.02, w);
@@ -680,56 +879,30 @@ function continentalField(d, spacing = 0) {
 function rawTerrain(d, spacing = 0) {
   spacing = Math.max(spacing, terrainMinSpacing());
   let R = radius(), scale = terrainScaleEff(), rough = cfg.mountainRuggedness, warp = cfg.terrainWarp, detail = cfg.terrainDetail;
-  // The highest massif, placed deep inside a continent; it carries a low pedestal.
-  const P = peakDirection(), Wp = peakMassifRadius(), pd = R * Math.hypot(d[0] - P[0], d[1] - P[1], d[2] - P[2]);
-  const massif = pd < Wp ? 1 - smooth(clamp(pd / Wp, 0, 1)) : 0;
-  let coast = continentalField(d, spacing);
-  let land = smooth(clamp(coast / .23, 0, 1));
+  terrainDry = 0;
+  let coast = continentalField(d, spacing), land = smooth(clamp(coast / .23, 0, 1));
   if (land <= 0) return 0;
-  // Domain warp bends the ranges into long irregular curves.
-  let wamp = warp * scale * .55 / R, wavelength = scale * 3.4, wd = norm([ d[0] + wamp * geoNoise(d, wavelength, 4), d[1] + wamp * geoNoise(d, wavelength, 5), d[2] + wamp * geoNoise(d, wavelength, 6) ]);
-  // Three levels, like Earth: a few major mountain belts thousands of km long
-  // (the zero lines of continental-scale noise), individual ranges packed
-  // inside them (finer zero lines), and low minor ranges elsewhere.
-  let majorW = Math.min(R * .5, 3e6 * terrainWidthScale()), mk = R / majorW, nd = perlin3d(wd[0] * mk + 13.71 + 2 * 19.19, wd[1] * mk - 28.13 + 2 * 7.37, wd[2] * mk + 41.91 - 2 * 11.53), n1 = nd[0];
-  let major = 1 - smooth(clamp((Math.abs(n1) - .02) / .14, 0, 1)), plate = smooth(clamp((.34 - Math.abs(n1)) / .22, 0, 1));
-  // Distance across the belt (metres) from the noise value and its surface slope;
-  // inside major belts the ranges run parallel to the belt at this distance.
-  let gr = nd[1] * wd[0] + nd[2] * wd[1] + nd[3] * wd[2], gt = Math.hypot(nd[1] - gr * wd[0], nd[2] - gr * wd[1], nd[3] - gr * wd[2]), across = n1 / Math.max(.05, gt) * majorW;
-  let beltW = Math.min(R * .45, scale * 11), bn = geoNoise(wd, beltW, 3), bn2 = geoNoise(wd, beltW * .42, 7);
-  let core = 1 - smooth(clamp((Math.abs(bn) - .05) / .2, 0, 1)), spur = (1 - smooth(clamp((Math.abs(bn2) - .03) / .15, 0, 1))) * .6 * smooth(clamp((.5 - Math.abs(bn)) / .3, 0, 1));
-  let ranges = Math.max(core, spur);
-  if (major > 0) {
-    // Parallel crests about 4 feature-scales apart, wandering along the belt.
-    let rs = scale * 4, phase = geoNoise(wd, scale * 30, 33) * 1.1 + geoNoise(wd, scale * 4, 34) * .35, crest = Math.pow(1 - Math.abs(Math.sin(Math.PI * across / rs + phase)), 1.6);
-    ranges = mix(ranges, Math.max(crest, spur * .7), major);
+  // Mountain mass, and its slope from two nearby samples along the surface.
+  const m0 = mountainMacro(d), H0 = m0[0], plateau = m0[1], style = m0[2];
+  terrainDry = plateau;
+  // Branching gullies and spurs carved into every slope; plateaus stay smoother.
+  let h = land * Math.max(0, H0), relief = Math.max(0, H0 - .02) * cfg.maxHeight;
+  if (relief * .35 >= 1 && (cfg.erosion ?? 1) > 0) {
+    const ax = Math.abs(d[1]) < .9 ? [ 0, 1, 0 ] : [ 1, 0, 0 ], t1 = norm(cross(d, ax)), t2 = cross(d, t1), step = scale * .05, e = step / R;
+    const H1 = mountainMacro(norm([ d[0] + t1[0] * e, d[1] + t1[1] * e, d[2] + t1[2] * e ]), macroOut, false, true)[0], H2 = mountainMacro(norm([ d[0] + t2[0] * e, d[1] + t2[1] * e, d[2] + t2[2] * e ]), macroOut, false, true)[0];
+    const sx = (H1 - H0) / step, sy = (H2 - H0) / step, carve = (.4 + .85 * cfg.valleyCarving) * (1 - .6 * plateau) * (.8 + .3 * style);
+    const gx = t1[0] * sx + t2[0] * sy, gy = t1[1] * sx + t2[1] * sy, gz = t1[2] * sx + t2[2] * sy, big = carve * gullyErosion(d, gx, gy, gz, relief, scale * 1.1, spacing, 6);
+    // A second, finer pass follows the carved slopes: ribs and couloirs on every face.
+    let fine = 0;
+    // Patchy rather than uniform, so the small gullies do not line up like a comb.
+    if (geoBand(scale * .05, spacing) > 0) fine = carve * .8 * smooth(clamp(.45 + .9 * geoNoise(d, scale * .13, 69), 0, 1)) * gullyErosion(d, gx + carve * gullyGrad[0], gy + carve * gullyGrad[1], gz + carve * gullyGrad[2], relief, scale * .05, spacing, 5);
+    h = land * Math.max(0, H0 + big + fine);
   }
-  // Major belts are mountainous throughout, highest along the ranges; elsewhere only minor ranges.
-  let belt = Math.max(major * mix(.45, 1, ranges), ranges * .32 * (1 - major)), foot = plate * .3 + (1 - smooth(clamp(Math.abs(bn) / .55, 0, 1))) * .08;
-  // Heights vary along each belt on a heavy-tailed curve: few giants, many lower ranges.
-  let u = clamp(geoNoise(d, majorW * .35, 8) * .8 + .5, 0, 1), strength = mix(.25, .35 + .65 * Math.pow(u, 1.6), major);
-  // The highest massif sits on a broad high plateau, like Tibet below the Himalaya.
-  plate = Math.max(plate, 1 - smooth(clamp(pd / (Wp * 4), 0, 1)));
-  foot = Math.max(foot, plate * .3);
-  // On the massif the ridges themselves are strongest; it only adds a low pedestal.
-  belt = Math.max(belt, smooth(clamp(massif * 1.8, 0, 1)));
-  strength = Math.max(strength, 1.3 * Math.pow(massif, .6));
-  // Start the ridged layers at ~0.6 km-scale wavelengths x 7: big ridged noise forms closed
-  // loops; the large shape comes from the belts and crests instead.
-  let mountains = erodedRidges(wd, scale * .45, spacing, Math.max(3, cfg.octaves + 1));
-  let hills = cfg.noiseType === "billow" ? Math.abs(mountains) * 1.7 : mountains, blend = cfg.noiseType === "ridged" ? Math.max(.94, rough) : rough;
-  let alpine = Math.max(0, .3 + mix(hills * .9, mountains * 1.9, blend)), massifShape = Math.pow(alpine, Math.max(.5, cfg.reliefPower));
-  // Lowland rolling terrain between ranges.
-  let regional = geoNoise(d, beltW * .3, 9);
-  // Valleys are correlated with the mountain field and deepen in high relief.
-  let channelW = scale * .68, channel = Math.abs(geoNoise(wd, channelW, 31)), channel2 = Math.abs(geoNoise(wd, channelW * .31, 32)), cut = (1 - smooth(clamp(channel / .28, 0, 1))) * (.65 + .35 * (1 - smooth(clamp(channel2 / .32, 0, 1))));
-  let envelope = belt * strength, mountainH = envelope * (.75 * massifShape + .18) * (1 - .14 * cfg.valleyCarving * cut);
-  let h = land * Math.max(0, .02 + .05 * Math.max(0, regional + .3) + foot * strength * (.5 + .5 * Math.max(0, hills + .2)) + mountainH + .16 * massif * massif);
   // Fine topography: independent ridges, ledges, gullies and rough rock, continuing to centimetre scales.
   // Amplitudes fall with wavelength so high frequencies do not create full-height spikes.
   let exposure = land * smooth(clamp(h / .25, 0, 1)), reliefScale = Math.min(1, cfg.maxHeight / 100), microScale = Math.min(1, R / 1e3), den = Math.max(1, cfg.maxHeight);
   if (detail > 0 && exposure > 0) {
-    const bands = [ [ scale * .23, .075 * den ], [ scale * .071, .022 * den ], [ 220 * microScale, 22 * reliefScale * microScale ], [ 70 * microScale, 7.8 * reliefScale * microScale ], [ 19 * microScale, 2.6 * reliefScale * microScale ], [ 5.2 * microScale, .72 * reliefScale * microScale ], [ cfg.summitWidth * microScale, .26 * reliefScale * microScale ], [ .62 * microScale, .065 * reliefScale * microScale ], [ .16 * microScale, .013 * reliefScale * microScale ] ];
+    const bands = [ [ scale * .23, .02 * den ], [ scale * .071, .008 * den ], [ 220 * microScale, 22 * reliefScale * microScale ], [ 70 * microScale, 7.8 * reliefScale * microScale ], [ 19 * microScale, 2.6 * reliefScale * microScale ], [ 5.2 * microScale, .72 * reliefScale * microScale ], [ cfg.summitWidth * microScale, .26 * reliefScale * microScale ], [ .62 * microScale, .065 * reliefScale * microScale ], [ .16 * microScale, .013 * reliefScale * microScale ] ];
     for (let i = 0; i < bands.length; i++) {
       let [ w, a ] = bands[i], gate = geoBand(w, spacing);
       if (gate <= 0) continue;
@@ -849,6 +1022,7 @@ function facePoint(f, u, v, spacing = 0) {
   return {
     d: d,
     h: h,
+    dry: terrainDry,
     p: mul(d, radius() + h)
   };
 }
@@ -1216,7 +1390,7 @@ function estimatePatchBytes(n) {
 }
 
 function terrainBiome(q, N, spacing = 0) {
-  let h = q.h, R = radius(), slope = clamp(dot(N, q.d), 0, 1), height = Math.max(1, cfg.maxHeight), lat = Math.abs(q.d[1]), wet = clamp(.57 + .5 * geoNoise(q.d, Math.min(R * .16, 11e3), 112) + .25 * geoNoise(q.d, Math.min(R * .055, 1350), 114), 0, 1), climate = 1 - .28 * smooth(clamp((lat - .55) / .42, 0, 1)), treeLine = Math.min(2850, height * .52) * climate * (.88 + .22 * wet), snowLine = Math.min(3900, height * .72) * climate * (1 + .16 * (.5 - wet));
+  let h = q.h, R = radius(), slope = clamp(dot(N, q.d), 0, 1), height = Math.max(1, cfg.maxHeight), lat = Math.abs(q.d[1]), wet = clamp(.57 + .5 * geoNoise(q.d, Math.min(R * .16, 11e3), 112) + .25 * geoNoise(q.d, Math.min(R * .055, 1350), 114), 0, 1) * (1 - .8 * (q.dry || 0)), climate = 1 - .55 * smooth(clamp((lat - .35) / .55, 0, 1)), treeLine = Math.min(3900, height * .44) * climate * (.88 + .22 * wet), snowLine = Math.min(5100, height * .58) * climate * (1 + .16 * (.5 - wet));
   let rock = 1 - smooth(clamp((slope - .48) / .39, 0, 1)), snow = smooth(clamp((h - snowLine) / Math.max(45, Math.min(850, height * .16)), 0, 1)) * smooth(clamp((slope - .56) / .3, 0, 1)), green = (1 - smooth(clamp((h - treeLine * .76) / Math.max(18, treeLine * .48), 0, 1))) * smooth(clamp((h - .5) / Math.max(2, Math.min(34, height * .01)), 0, 1)) * (1 - rock * .85), forest = green * smooth(clamp((wet - .23) / .52, 0, 1)) * smooth(clamp((slope - .62) / .25, 0, 1)), alpine = (1 - snow) * smooth(clamp((h - treeLine * .7) / Math.max(20, treeLine * .45), 0, 1)) * (1 - rock) * .65;
   if (cfg.forestDetail > 0 && forest > 0) {
     const a = Math.min(R * .08, 1900), b = Math.min(R * .025, 330), grove = .5 + .48 * geoNoise(q.d, a, 164) * geoBand(a, spacing) + .3 * geoNoise(q.d, b, 165) * geoBand(b, spacing);
@@ -1249,6 +1423,8 @@ function terrainColor(q, N, spacing = 0) {
   // Scree near the snowline and exposed darker rock on steep faces.
   let scree = (1 - b.snow) * smooth(clamp((alt - .35) / .25, 0, 1)) * (1 - b.green) * (.25 + .4 * (1 - b.rock));
   base = base.map((x, i) => mix(x, [ .57, .52, .44 ][i], scree));
+  // Dry steppe on plateaus in the rain shadow of the ranges.
+  base = base.map((x, i) => mix(x, [ mix(.5, .64, t), mix(.43, .54, t), mix(.3, .38, t) ][i], (q.dry || 0) * (1 - b.forest) * .7));
   base = base.map((x, i) => mix(x, [ .9, .94, .98 ][i], b.snow));
   let shore = (1 - smooth(clamp((h - .25) / Math.max(1, Math.min(13, H * .008)), 0, 1))) * smooth(clamp((dot(N, q.d) - .75) / .23, 0, 1));
   return base.map((x, i) => mix(x, [ .72, .61, .39 ][i], shore * .92));
@@ -1419,7 +1595,7 @@ function startTerrainWorker() {
   if (workerUnavailable || typeof Worker === "undefined" || typeof Blob === "undefined" || typeof URL === "undefined") return false;
   let url;
   try {
-    let helpers = [ clamp, mix, smooth, add, sub, mul, dot, cross, norm ], names = [ "clamp", "mix", "smooth", "add", "sub", "mul", "dot", "cross", "norm" ], fns = [ radius, hash3, fade, grad3, perlin3, gradX, gradY, gradZ, perlin3d, terrainWidthScale, terrainScaleEff, peakDirection, peakMassifRadius, erodedRidges, geoNoise, geoBand, roundedRidgeAbs, continentalField, rawTerrain, normalizedHeight, summitCliffHeight, terrainDir, faceDir, facePoint, terrainMinSpacing, terrainMeshSteps, treePatchLimit, treePatchCount, terrainBiome, terrainColor, addPatchTrees, makePatchData ], source = "let cfg,terrainReference,summitCrowns;var peakCacheKey=[],peakCacheDir=null;const perlinOut=[0,0,0,0];const mobile=" + JSON.stringify(mobile) + ";" + helpers.map((f, i) => "const " + names[i] + "=" + f.toString() + ";").join("") + fns.map(f => f.toString()).join("\n") + "\nself.onmessage=e=>{let j=e.data;cfg=j.cfg;terrainReference=j.terrainReference;summitCrowns=j.summitCrowns;let data=makePatchData(j.n);self.postMessage({key:j.n.key,generation:j.generation,data},[data.v.buffer,data.ix.buffer,data.forestMask.buffer])};";
+    let helpers = [ clamp, mix, smooth, add, sub, mul, dot, cross, norm ], names = [ "clamp", "mix", "smooth", "add", "sub", "mul", "dot", "cross", "norm" ], fns = [ radius, hash3, fade, grad3, perlin3, gradX, gradY, gradZ, perlin3d, terrainWidthScale, terrainScaleEff, peakDirection, peakMassifRadius, mountainMacro, gullyWave, easeOutSq, smoothStartRamp, gullyErosion, geoNoise, geoBand, roundedRidgeAbs, continentalField, rawTerrain, normalizedHeight, summitCliffHeight, terrainDir, faceDir, facePoint, terrainMinSpacing, terrainMeshSteps, treePatchLimit, treePatchCount, terrainBiome, terrainColor, addPatchTrees, makePatchData ], source = "let cfg,terrainReference,summitCrowns;var terrainDry=0;var peakCacheKey=[],peakCacheDir=null;const perlinOut=[0,0,0,0];const macroOut=[0,0,0],macroSlow=[0,0,0,0,0];const gullyOut=[0,0,0,0,0,0];const gullyGrad=[0,0,0];const mobile=" + JSON.stringify(mobile) + ";" + helpers.map((f, i) => "const " + names[i] + "=" + f.toString() + ";").join("") + fns.map(f => f.toString()).join("\n") + "\nself.onmessage=e=>{let j=e.data;cfg=j.cfg;terrainReference=j.terrainReference;summitCrowns=j.summitCrowns;let data=makePatchData(j.n);self.postMessage({key:j.n.key,generation:j.generation,data},[data.v.buffer,data.ix.buffer,data.forestMask.buffer])};";
     url = URL.createObjectURL(new Blob([ source ], {
       type: "text/javascript"
     }));
@@ -6901,7 +7077,7 @@ function frame(t) {
 }
 
 function updateWorldKey() {
-  return [ cfg.maxHeight, cfg.seed, cfg.planetRadius, cfg.terrainSampleMin, cfg.noiseType, cfg.terrainScale, cfg.octaves, cfg.persistence, cfg.lacunarity, cfg.landBias, cfg.reliefPower, cfg.terrainDetail, cfg.coastDetail, cfg.coastOctaves, cfg.coastPersistence, cfg.coastLacunarity, cfg.rockRelief, cfg.summitWidth, cfg.summitCrownRadius, cfg.summitCliffs, cfg.mountainRuggedness, cfg.valleyCarving, cfg.terrainWarp, cfg.erosion, cfg.terrainAutoWidth, "terrain-v2" ].join(",");
+  return [ cfg.maxHeight, cfg.seed, cfg.planetRadius, cfg.terrainSampleMin, cfg.noiseType, cfg.terrainScale, cfg.octaves, cfg.persistence, cfg.lacunarity, cfg.landBias, cfg.reliefPower, cfg.terrainDetail, cfg.coastDetail, cfg.coastOctaves, cfg.coastPersistence, cfg.coastLacunarity, cfg.rockRelief, cfg.summitWidth, cfg.summitCrownRadius, cfg.summitCliffs, cfg.mountainRuggedness, cfg.valleyCarving, cfg.terrainWarp, cfg.erosion, cfg.terrainAutoWidth, "terrain-v3" ].join(",");
 }
 
 function openSettings() {
