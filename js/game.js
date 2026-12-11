@@ -141,6 +141,8 @@ const numberLimits = {
   touchCurve: [ 1, 3 ],
   touchSmoothing: [ 0, .2 ],
   touchOpacity: [ .25, 1 ],
+  touchLookSpeed: [ .25, 3 ],
+  touchLookReturn: [ .5, 8 ],
   gridGhost: [ 0, 1 ],
   predictionTapeWidth: [ .5, 10 ],
   predictionRibbonWidth: [ .08, 2 ],
@@ -2981,12 +2983,44 @@ function wrapAngle(a) {
   return Math.atan2(Math.sin(a), Math.cos(a));
 }
 
+// Touch look state. touchLook is the live gesture: {mode:"one", id, x, y, sx, sy, live},
+// {mode:"two", mid} or {mode:"spent"} (a finger left over from a two-finger look; ignored).
+// lookHome is the view saved when a two-finger look starts; the camera eases back to it.
+let touchLook = null, lookHome = null, lookReturning = false;
+
+function touchLookBusy() {
+  return lookReturning || touchLook?.mode === "two" || touchLook?.mode === "one" && touchLook.live;
+}
+
+function dropTouchLook() {
+  // Cancel any temporary look and put the camera straight back where it was.
+  if (lookHome) {
+    camYaw = lookHome.yaw;
+    camPitch = lookHome.pitch;
+    camManual = lookHome.manual;
+  }
+  touchLook = lookHome = null;
+  lookReturning = false;
+}
+
+function touchLookStep(dt) {
+  if (!lookReturning || !lookHome) return;
+  let t = 1 - Math.exp(-dt * cfg.touchLookReturn), dy = wrapAngle(lookHome.yaw - camYaw), dp = wrapAngle(lookHome.pitch - camPitch);
+  if (Math.abs(dy) + Math.abs(dp) < .002) {
+    dropTouchLook();
+    return;
+  }
+  camYaw += dy * t;
+  camPitch += dp * t;
+}
+
 function cameraStep(dt) {
   if (Math.hypot(...camInput) > .04) {
     camManual = true;
     camYaw -= camInput[0] * dt * 2;
     camPitch += camInput[1] * dt * 1.6;
   }
+  touchLookStep(dt);
   camYaw = wrapAngle(camYaw);
   camPitch = wrapAngle(camPitch);
 }
@@ -3043,7 +3077,7 @@ function cameraFollow(dt) {
       }
     }
   }
-  if (dragCam || Math.hypot(...camInput) > .04) return;
+  if (dragCam || touchLookBusy() || Math.hypot(...camInput) > .04) return;
   let chase = cfg.velocityCamera && !cfg.worldCamera && !cfg.firstPerson && !p.grounded && !p.takeoff && !p.jumping;
   if (!cfg.autoCamera && (!chase || camManual)) return;
   let t = 1 - Math.exp(-dt * (chase ? cfg.cameraRecovery : 2.5)), targetYaw = cfg.worldCamera ? p.yaw : 0, targetPitch = cfg.worldCamera ? p.pitch + .22 : chase ? 0 : .22;
@@ -7977,7 +8011,7 @@ function buildSettings() {
   select(ground, "Crash respawn", [ [ "summit", "Summit" ], [ "nearby", "Last safe ground" ] ], () => cfg.crashMode, v => cfg.crashMode = v);
   check(ground, "Random seed on restart", () => cfg.randomOnRestart, v => cfg.randomOnRestart = v);
   check(ground, "Floating touch joysticks", () => cfg.floatingSticks, v => cfg.floatingSticks = v);
-  check(ground, "Swap thumbsticks (movement left, camera right)", () => cfg.swapSticks, v => cfg.swapSticks = v);
+  check(ground, "Swap thumbsticks (pitch left, bank right)", () => cfg.swapSticks, v => cfg.swapSticks = v);
   small(ground, "Recoverable impacts stay at the collision location. Moderate steep slopes slide downhill; extreme landing slopes restart at the summit. Walking off a cliff still enters flight. Sea level is a walkable surface for this sandbox. Full movement input gradually accelerates to peak running speed. Half analog deflection targets walking pace. Shift / RUN toggles extra acceleration, not a higher speed cap. Turning sprint off does not reduce achieved speed. Space / Jump with no forward or backward input is vertical. Moving jumps remain upright on safe terrain; forward jumps into a dangerous drop immediately unfold the suit. Neutral airborne controls hold body orientation; gravity and aerodynamics still change the flight path. Release Space / Jump before pressing again for boost. Sprint resets on takeoff or restart.");
   let streaming = field("Terrain streaming");
   range(streaming, "Generation workers (0 = automatic)", 0, 6, 1, () => cfg.terrainWorkerCount, v => cfg.terrainWorkerCount = v, v => v === 0 ? "Auto" : v + " workers");
@@ -8056,14 +8090,16 @@ function buildSettings() {
   range(controls, "Brake throttle", 0, 1, .01, () => cfg.brakeThrottle, v => setBrakeThrottle(v), v => Math.round(v * 100) + "%");
   range(cameraControls, "Switch speed tape to Mach at", .5, 1, .05, () => cfg.machSwitch, v => cfg.machSwitch = v, v => "M " + v.toFixed(2));
   range(cameraControls, "Mouse yoke full-deflection travel", 40, 300, 5, () => cfg.yokeRange, v => cfg.yokeRange = v, v => v + " px");
-  small(controls, "Left drag or left stick adjusts the camera offset in yaw and pitch without moving the character. The velocity-following chase camera recenters after look input ends in flight. Right drag acts like an analog WASD controller: up/down walks forward/back on the ground or dives/pulls up in flight; left/right turns on the ground or banks in flight; Alt / Hold brake slows actual velocity. Adjust live throttle with Q/E or the HUD; hold Space/BOOST, or toggle continuous boost with B. O / ORBIT opens the orbital speed selector (1×–25× or Off). Q/E steer yaw without banking in Orbit; U toggles automatic orbit terrain avoidance. Terrain impacts remain enabled.");
+  small(controls, "Left drag (or a one-finger touch drag) adjusts the camera offset in yaw and pitch without moving the character. The velocity-following chase camera recenters after look input ends in flight. Right drag acts like an analog WASD controller: up/down walks forward/back on the ground or dives/pulls up in flight; left/right turns on the ground or banks in flight; Alt / Hold brake slows actual velocity. Adjust live throttle with Q/E or the HUD; hold Space/BOOST, or toggle continuous boost with B. O / ORBIT opens the orbital speed selector (1×–25× or Off). Q/E steer yaw without banking in Orbit; U toggles automatic orbit terrain avoidance. Terrain impacts remain enabled.");
   let touch = field("Mobile touch controls");
   range(touch, "Radial dead zone", .05, .35, .01, () => cfg.touchDeadzone, v => cfg.touchDeadzone = v, v => Math.round(v * 100) + "%");
   range(touch, "Directional (cross-axis) dead zone", 0, .3, .01, () => cfg.touchAxisDeadzone, v => cfg.touchAxisDeadzone = v, v => Math.round(v * 100) + "%");
   range(touch, "Fine-control response curve", 1, 3, .05, () => cfg.touchCurve, v => cfg.touchCurve = v, v => v.toFixed(2));
   range(touch, "Input smoothing", 0, .2, .005, () => cfg.touchSmoothing, v => cfg.touchSmoothing = v, v => Math.round(v * 1e3) + " ms");
   range(touch, "Control opacity", .25, 1, .05, () => cfg.touchOpacity, v => cfg.touchOpacity = v, v => Math.round(v * 100) + "%");
-  small(touch, "Landscape only. Both sticks have radial and directional dead zones that reject unintended sideways input during pitch and unintended vertical input during turns. Directional dead zone grows with dominant-axis deflection; 0% restores radial-only behavior. Deliberate diagonals remain analog. Full deflection retains full authority; filtered axes snap to zero without smoothing tails.");
+  range(touch, "Touch camera look speed", .25, 3, .05, () => cfg.touchLookSpeed, v => cfg.touchLookSpeed = v, v => v.toFixed(2) + "×");
+  range(touch, "Two-finger look return speed", .5, 8, .1, () => cfg.touchLookReturn, v => cfg.touchLookReturn = v, v => v.toFixed(1) + "/s");
+  small(touch, "Landscape only. Left stick banks / turns (left-right only); right stick pitches / walks (up-down only). Swap thumbsticks mirrors them. YAW buttons still steer without banking. On the open screen, drag one finger to move the camera (left-right orbits, up-down tilts) and it stays there; drag two fingers for a temporary look that eases back to the previous view when you let go; pinch with the same two fingers for chase distance. Dead zone, response curve and smoothing apply to each stick along its own axis.");
   let character = field("Pilot appearance");
   check(character, "Use Mint Wingsuit Flyer GLB", () => cfg.pilotUseGLB, v => {
     cfg.pilotUseGLB = v;
@@ -8389,7 +8425,8 @@ function smoothStick(value, target, dt, smoothing) {
   return [ 0, 1 ].map(i => target[i] === 0 ? 0 : mix(value[i], target[i], t));
 }
 
-function bindStick(id, set) {
+// axis "x" or "y" locks a stick to one direction (input and knob travel); null keeps it two-axis.
+function bindStick(id, set, axis = null) {
   let e = $(id), knob = e.querySelector("i"), pid = null, origin = null, target = [ 0, 0 ], value = [ 0, 0 ], reach = 1;
   function reset() {
     let old = pid;
@@ -8408,7 +8445,7 @@ function bindStick(id, set) {
   });
   function move(ev) {
     if (ev.pointerId !== pid || !active) return;
-    let x = (ev.clientX - origin[0]) / reach, y = (ev.clientY - origin[1]) / reach, m = Math.max(1, Math.hypot(x, y));
+    let x = axis === "y" ? 0 : (ev.clientX - origin[0]) / reach, y = axis === "x" ? 0 : (ev.clientY - origin[1]) / reach, m = Math.max(1, Math.hypot(x, y));
     target = stickVector(x, y, cfg.touchDeadzone, cfg.touchCurve, cfg.touchAxisDeadzone);
     value = value.map((v, i) => target[i] === 0 ? 0 : v);
     set(value);
@@ -8433,12 +8470,24 @@ function bindStick(id, set) {
   };
 }
 
-bindStick("camStick", v => camInput = v);
+// Split flight sticks: the left stick (#camStick, id kept for layout CSS) only banks / turns,
+// the right stick (#flightStick) only pitches / walks forward and back. Swap Sticks mirrors them.
+let stickBank = 0, stickPitch = 0;
+
+function applySplitSticks() {
+  steer = [ stickBank, stickPitch ];
+  if (active && orbitLock && Math.hypot(...steer) > .12) releaseOrbit();
+}
+
+bindStick("camStick", v => {
+  stickBank = v[0];
+  applySplitSticks();
+}, "x");
 
 bindStick("flightStick", v => {
-  steer = v;
-  if (active && orbitLock && Math.hypot(...v) > .12) releaseOrbit();
-});
+  stickPitch = v[1];
+  applySplitSticks();
+}, "y");
 
 stickResets.push(() => {
   const old = touchJumpPointer;
@@ -8477,6 +8526,7 @@ $("mobileBrake").onpointerup = $("mobileBrake").onpointercancel = $("mobileBrake
 };
 
 $("cameraReset").onclick = () => {
+  dropTouchLook();
   camYaw = 0;
   camPitch = .22;
   camRoll = 0;
@@ -8612,33 +8662,91 @@ function pinchSpan() {
   return Math.hypot(a[0] - b[0], a[1] - b[1]);
 }
 
+function touchMidpoint() {
+  let [ a, b ] = cameraTouches.values();
+  return [ (a[0] + b[0]) / 2, (a[1] + b[1]) / 2 ];
+}
+
+// Same direction as mouse drag. Speed 1 turns about 2.4 rad across the short side of the screen.
+function applyTouchLook(dx, dy) {
+  let k = cfg.touchLookSpeed * 2.4 / Math.max(240, Math.min(innerWidth, innerHeight));
+  camYaw = wrapAngle(camYaw - dx * k);
+  camPitch = wrapAngle(camPitch + dy * k);
+}
+
 function clearCameraPinch() {
   let ids = [ ...cameraTouches.keys() ];
   cameraTouches.clear();
+  dropTouchLook();
   cameraPinchSpan = null;
   if (cameraPinchDirty) saveSettings();
   cameraPinchDirty = false;
   for (let id of ids) if (canvas.hasPointerCapture?.(id)) canvas.releasePointerCapture(id);
 }
 
+// Touch camera on the open screen:
+// one finger drags the view (yaw left/right, pitch up/down) and it stays there;
+// two fingers drag a temporary look that eases back once a finger lifts;
+// pinch / spread with the same two fingers still sets chase distance.
 function cameraTouchDown(e) {
-  if (settingsOpen || cfg.firstPerson || portraitBlocked() || cameraTouches.size >= 2) return;
+  if (settingsOpen || portraitBlocked() || cameraTouches.size >= 2) return;
   e.preventDefault();
   cameraTouches.set(e.pointerId, [ e.clientX, e.clientY ]);
   canvas.setPointerCapture(e.pointerId);
   cameraPinchSpan = pinchSpan();
+  if (cameraTouches.size === 1) {
+    touchLook = {
+      mode: "one",
+      id: e.pointerId,
+      x: e.clientX,
+      y: e.clientY,
+      sx: e.clientX,
+      sy: e.clientY,
+      live: false
+    };
+  } else {
+    // Keep the original home if a previous two-finger look is still easing back.
+    lookHome ||= {
+      yaw: camYaw,
+      pitch: camPitch,
+      manual: camManual
+    };
+    lookReturning = false;
+    camManual = true;
+    touchLook = {
+      mode: "two",
+      mid: touchMidpoint()
+    };
+  }
 }
 
 function cameraTouchMove(e) {
   if (!cameraTouches.has(e.pointerId)) return;
-  if (settingsOpen || cfg.firstPerson || portraitBlocked()) {
+  if (settingsOpen || portraitBlocked()) {
     clearCameraPinch();
     return;
   }
   e.preventDefault();
   cameraTouches.set(e.pointerId, [ e.clientX, e.clientY ]);
+  if (touchLook?.mode === "two" && cameraTouches.size === 2) {
+    let mid = touchMidpoint();
+    applyTouchLook(mid[0] - touchLook.mid[0], mid[1] - touchLook.mid[1]);
+    touchLook.mid = mid;
+  } else if (touchLook?.mode === "one" && touchLook.id === e.pointerId) {
+    if (!touchLook.live) {
+      // Ignore tap jitter; a real drag also cancels any two-finger spring-back in progress.
+      if (Math.hypot(e.clientX - touchLook.sx, e.clientY - touchLook.sy) < 6) return;
+      touchLook.live = true;
+      lookHome = null;
+      lookReturning = false;
+      camManual = true;
+    }
+    applyTouchLook(e.clientX - touchLook.x, e.clientY - touchLook.y);
+    touchLook.x = e.clientX;
+    touchLook.y = e.clientY;
+  }
   let span = pinchSpan();
-  if (span !== null && cameraPinchSpan !== null) {
+  if (span !== null && cameraPinchSpan !== null && !cfg.firstPerson) {
     // Pinch in: zoom out. Spread: zoom in. One step per 6% change in finger span.
     pinchSteps += Math.log(cameraPinchSpan / Math.max(1, span)) / Math.log(1.06);
     const whole = Math.trunc(pinchSteps), old = cfg.cameraZoomStep;
@@ -8653,6 +8761,14 @@ function cameraTouchMove(e) {
 
 function cameraTouchEnd(e) {
   if (!cameraTouches.delete(e.pointerId)) return;
+  if (touchLook?.mode === "two") {
+    // Two-finger look ended: ease back to the saved view; the remaining finger is ignored until lifted.
+    lookReturning = !!lookHome;
+    touchLook = {
+      mode: "spent"
+    };
+  } else if (touchLook?.mode === "one" && touchLook.id === e.pointerId) touchLook = null;
+  if (!cameraTouches.size) touchLook = null;
   cameraPinchSpan = pinchSpan();
   if (cameraPinchDirty) {
     saveSettings();

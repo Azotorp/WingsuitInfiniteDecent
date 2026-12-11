@@ -82,6 +82,8 @@ export const defaults = {
   "touchCurve": 1.65,
   "touchSmoothing": .055,
   "touchOpacity": .8,
+  "touchLookSpeed": 1,
+  "touchLookReturn": 2.5,
   "terrainMaterials": true,
   "terrainTrees": true,
   "clouds": false,
