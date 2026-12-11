@@ -107,7 +107,7 @@ export const defaults = {
   "crashMode": "summit",
   "floatingSticks": false,
   "randomOnRestart": false,
-  "gridMode": "auto",
+  "gridMode": "smart",
   "gridHex": [ "#ffffff", "#1eff44", "#0070ff", "#a335ee", "#ff8000", "#e268a8", "#e5cc80", "#00ccff" ],
   "gridEnabled": [ true, true, true, true, true, true, true, true ],
   "gridLabels": [ true, true, true, true, true, true, true, true ],
@@ -152,5 +152,10 @@ export const defaults = {
   "gridOpticalFullPx": [ 24, 24, 24, 24, 24, 24, 24, 24 ],
   "gridOpticalMaxPx": [ 320, 320, 320, 320, 320, 320, 320, 320 ],
   "gridOpticalOverride": [ true, true, true, true, true, true, true, true ],
-  "gridModelVersion": 1
+  "gridModelVersion": 2,
+  "gridMinOpacity": .15,
+  "gridMaxOpacity": .6,
+  "gridFadeSpeed": 6,
+  "gridVisibleScales": 3,
+  "gridDetail": "balanced"
 };

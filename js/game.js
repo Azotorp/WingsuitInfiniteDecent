@@ -58,7 +58,11 @@ const numberLimits = {
   treeDistanceScale: [ 1, 5 ],
   forestDetail: [ 0, 2 ],
   startAltitudeKm: [ .001, 1e6 ],
-  gridModelVersion: [ 1, 1 ],
+  gridModelVersion: [ 1, 2 ],
+  gridMinOpacity: [ 0, 1 ],
+  gridMaxOpacity: [ 0, 1 ],
+  gridFadeSpeed: [ 1, 30 ],
+  gridVisibleScales: [ 1, 4 ],
   flightModelVersion: [ 1, 1 ],
   airDensity0: [ 0, 5 ],
   airScaleHeight: [ 1e3, 4e4 ],
@@ -162,7 +166,8 @@ const enums = {
   aeroCalibration: [ "terminal", "physical" ],
   brakeMode: [ "air", "powered" ],
   crashMode: [ "summit", "nearby" ],
-  gridMode: [ "auto", "manual" ],
+  gridMode: [ "smart", "auto", "manual" ],
+  gridDetail: [ "low", "balanced", "high" ],
   noiseType: [ "perlin", "ridged", "billow" ]
 };
 
@@ -262,10 +267,14 @@ function normalizeSettings(saved, strict = false) {
   }
   result.predictionStyleRevision = 1;
   if (!Object.prototype.hasOwnProperty.call(saved, "gravityMode") && !Object.prototype.hasOwnProperty.call(saved, "planetMass") && ((saved.gravity ?? 9.81) !== 9.81 || (saved.planetRadius ?? 6371e3) !== 6371e3)) result.gravityMode = "surface";
-  if (saved.gridModelVersion !== 1) {
+  if (saved.gridModelVersion !== 1 && saved.gridModelVersion !== 2) {
     for (const k of [ "gridTimeFast", "gridTimeFullFast", "gridTimeFullSlow", "gridTimeSlow", "gridOpacityMin", "gridOpacityMax", "gridOpacityBelow", "gridOpacityAbove", "gridGroundEnabled", "gridGroundLabelEnabled", "gridGroundMode", "gridGroundNear", "gridGroundFar", "gridGroundOpacity", "gridOpticalAir", "gridOpticalGround", "gridOpticalMinPx", "gridOpticalFullPx", "gridOpticalMaxPx", "gridOpticalOverride", "gridMode", "ranges", "gridRangeMin" ]) result[k] = JSON.parse(JSON.stringify(defaults[k]));
   }
-  result.gridModelVersion = 1;
+  // Version 2 introduces the smart grid. Existing per-scale tuning is kept for
+  // Advanced mode, but every saved profile switches to Smart once.
+  if (saved.gridModelVersion !== 2) result.gridMode = "smart";
+  result.gridModelVersion = 2;
+  if (result.gridMinOpacity > result.gridMaxOpacity) result.gridMinOpacity = result.gridMaxOpacity;
   for (let i = 0; i < 8; i++) validateGridSettings(result, i);
   if (saved.pilotRigRevision !== 1) result.pilotAnimation = true;
   result.pilotRigRevision = 1;
@@ -4375,7 +4384,73 @@ function gridSpeedOpacity(i, speed, mode = cfg.gridMode) {
   return mix(atMax,above,smooth(gridLogFraction(t,max,max*2)));
 }
 function gridRange(i, speed, mode = cfg.gridMode) {
+  if (mode === "smart") return gridDetailPreset().air;
   return mode === "manual" ? cfg.ranges[i] : mix(cfg.gridRangeMin[i], cfg.ranges[i], gridSpeedFraction(i, speed));
+}
+// Smart grid. One continuous "scale" P (0 = 1 m, 1 = 10 m, ... 7 = 10,000 km)
+// decides which powers of ten are worth drawing:
+//  - motion: a scale whose cells stream past faster than gridFadeSpeed per
+//    second is noise, so it fades out (half faded exactly at that rate);
+//  - screen: a scale whose lines would sit closer than ~24 CSS px at the
+//    viewing distance is mush, so it fades out. For the ground grid the
+//    viewing distance includes height above ground.
+// The finest readable scale draws at max opacity, the next ones step down
+// toward min opacity, and anything past gridVisibleScales is not built at all.
+const GRID_DETAIL = {
+  low: { air: 4, ground: 6, budget: 6000 },
+  balanced: { air: 6, ground: 8, budget: 12000 },
+  high: { air: 9, ground: 12, budget: 22000 }
+};
+let gridSmart = null;
+function smartGridOn() {
+  return cfg.gridMode === "smart";
+}
+function gridDetailPreset() {
+  return GRID_DETAIL[cfg.gridDetail] || GRID_DETAIL.balanced;
+}
+function gridPixelScale() {
+  const w = Math.max(1, canvas.clientWidth), h = Math.max(1, canvas.clientHeight);
+  return h * .5 / Math.tan(horizontalToVerticalFov(cfg.fov, w / h) / 2);
+}
+function smartGridScale(speed, distance) {
+  const motion = Math.log10(Math.max(.01, speed) / Math.max(.1, cfg.gridFadeSpeed)) + .5;
+  const screen = Math.log10(Math.max(.01, distance) * 24 / Math.max(1, gridPixelScale()));
+  return clamp(Math.max(motion, screen), 0, gridSizes.length - 1);
+}
+function smartGridWeights(P) {
+  const n = clamp(Math.round(cfg.gridVisibleScales), 1, 4), hi = cfg.gridMaxOpacity, lo = Math.min(cfg.gridMinOpacity, hi);
+  return gridSizes.map((_, i) => {
+    const d = i - P, vis = smooth(d + 1) * (1 - smooth(d - (n - 1)));
+    return {
+      vis: vis,
+      opacity: vis * mix(hi, lo, n > 1 ? clamp(d / (n - 1), 0, 1) : 0),
+      // Labels only on the primary scale and the one above it.
+      label: vis * smooth((d + .5) / .5) * (1 - smooth(d - 1))
+    };
+  });
+}
+function updateSmartGrid(p) {
+  if (!smartGridOn() || !p) {
+    gridSmart = null;
+    return;
+  }
+  const speed = Number.isFinite(p.speed) ? p.speed : 0, cam = cfg.firstPerson ? 1 : Math.max(1, cfg.cameraDistance), agl = Math.max(0, p.y - groundHeight(p.x, p.z));
+  gridSmart = {
+    air: smartGridWeights(smartGridScale(speed, cam)),
+    ground: smartGridWeights(smartGridScale(speed, Math.hypot(agl, cam)))
+  };
+}
+function smartTier(ground, i) {
+  return gridSmart ? gridSmart[ground ? "ground" : "air"][i] : null;
+}
+function gridGroundTierEnabled(i) {
+  return smartGridOn() || cfg.gridGroundEnabled[i];
+}
+function gridGroundLabelTierEnabled(i) {
+  return smartGridOn() || cfg.gridGroundLabelEnabled[i];
+}
+function gridMasterOpacity() {
+  return smartGridOn() ? cfg.gridMaxOpacity : cfg.master;
 }
 
 function gridGeometryRange(i, speed, g, requested = gridRange(i, speed)) {
@@ -4394,24 +4469,29 @@ function gridWeights(speed) {
 }
 
 function gridTierEnabled(i) {
-  return cfg.grid && cfg.gridEnabled[i] && gridSizes[i] / radius() <= Math.PI / 2;
+  return cfg.grid && (smartGridOn() || cfg.gridEnabled[i]) && gridSizes[i] / radius() <= Math.PI / 2;
 }
 
 function gridOpacity(i, speed) {
-  return gridTierEnabled(i) ? clamp(gridSpeedOpacity(i, speed) * cfg.master, 0, 1) : 0;
+  if (!gridTierEnabled(i)) return 0;
+  if (gridSmart) return gridSmart.air[i].opacity;
+  return clamp(gridSpeedOpacity(i, speed) * cfg.master, 0, 1);
 }
 
 function groundGridOpacity(i, speed) {
-  if (!gridTierEnabled(i) || !cfg.gridGroundEnabled[i]) return 0;
+  if (!gridTierEnabled(i) || !gridGroundTierEnabled(i)) return 0;
+  if (gridSmart) return gridSmart.ground[i].opacity;
   const mode = cfg.gridGroundMode[i], motion = mode === "distance" ? 1 : clamp(gridSpeedOpacity(i, speed), 0, 1);
   return clamp(cfg.gridGroundOpacity[i] * motion * cfg.master, 0, 1);
 }
 
 function groundGridRange(i, speed) {
+  if (smartGridOn()) return gridDetailPreset().ground;
   return cfg.gridGroundMode[i] === "time" ? gridRange(i, speed) : cfg.gridGroundFar[i];
 }
 
 function groundGridNear(i) {
+  if (smartGridOn()) return gridDetailPreset().ground * .5;
   return cfg.gridGroundMode[i] === "time" ? 0 : cfg.gridGroundNear[i];
 }
 
@@ -4439,7 +4519,9 @@ let groundDepthTarget = null, groundDepthCopy = null, groundDepthReady = false, 
 
 function beginGroundDepth(w, h, p) {
   groundDepthReady = false;
-  if (!groundDepthSupported || groundDepthFailed || !cfg.grid || !cfg.labels || !cfg.gridGroundLabels || cfg.master <= 0 || !gridSizes.some((_, i) => gridLabelsVisible(i) && cfg.gridGroundLabelEnabled[i] && cfg.gridGroundEnabled[i] && (groundGridOpacity(i, p.speed) > .005 || cfg.gridOpticalGround[i]))) return;
+  // This extra full-screen pass is only worth paying for while ground labels can actually show.
+  const zooming = zoomPhase > 0 || !smartGridOn();
+  if (!groundDepthSupported || groundDepthFailed || !cfg.grid || !cfg.labels || !cfg.gridGroundLabels || gridMasterOpacity() <= 0 || !gridSizes.some((_, i) => gridLabelsVisible(i) && gridGroundLabelTierEnabled(i) && gridGroundTierEnabled(i) && (groundGridOpacity(i, p.speed) > .005 || cfg.gridOpticalGround[i] && zooming))) return;
   if (!groundDepthCopy) {
     try {
       groundDepthCopy = locations(makeProgram(skyVS, cloudCompositeFS), [ "a" ], [ "cloudColor", "cloudDepth" ]);
@@ -4631,7 +4713,9 @@ function gridLabelRadiusCells(stride, ground) {
 }
 
 function gridLabelsVisible(i) {
-  return cfg.labels && cfg.gridLabels[i];
+  if (!cfg.labels) return false;
+  if (gridSmart) return gridSmart.air[i].label > .02 || gridSmart.ground[i].label > .02;
+  return smartGridOn() || cfg.gridLabels[i];
 }
 
 function gridLabelHeight(alt, surface) {
@@ -4696,13 +4780,6 @@ function gridSurfaceMesh(dir, fallbackSpacing=0){
   const a=get(ids[0]),b=get(ids[1]),c=get(ids[2]),normal=cross(sub(b,a),sub(c,a)),den=dot(normal,dir);
   const height=Math.abs(den)>1e-15?dot(normal,add(a,mesh.origin))/den-R:terrainDir(dir,fallbackSpacing);
   return {height:Number.isFinite(height)?height:terrainDir(dir,fallbackSpacing),spacing:Math.max(.05,R*n.span/steps)};
-}
-function gridArcLength(x,z,xx,zz,h,R){
-  return (R+h)*(x===xx?Math.abs(zz-z)/R:Math.abs(xx-x)/R*Math.abs(Math.cos(z/R)));
-}
-function gridLengthText(length){
-  const metres=Math.max(0,Math.round(length));
-  return metres<1000?metres+" m":(metres/1000).toLocaleString("en-CA",{minimumFractionDigits:0,maximumFractionDigits:3,useGrouping:false})+" km";
 }
 function buildGrid(i, p, g = gridBuffers[i], groundOnly = false, requested = gridRange(i, p.speed || 0), remote = false) {
   let step = gridSizes[i], range = gridGeometryRange(i, p.speed || 0, g, requested), R = radius(), angular = step / R, stride = gridStride(range), anchor = Math.max(range <= 4 ? 2 : 4, stride), ix = angular >= .1 ? 0 : Math.round(p.x / step / anchor) * anchor, iy = groundOnly ? 0 : Math.round(p.y / step / anchor) * anchor, iz = angular >= .1 ? 0 : Math.round(p.z / step / anchor) * anchor, key = [ R, ix, iy, iz, range, groundOnly, remote, gridLabelsVisible(i), cfg.gridRelativeLabels, cfg.gridGroundLabels, cfg.gridGroundLabelEnabled[i], cfg.gridSurfaceLines, spawnOrigin.y, updateWorldKey() ].join(",");
@@ -4819,7 +4896,7 @@ function buildGrid(i, p, g = gridBuffers[i], groundOnly = false, requested = gri
         const lift=Math.max(.08,Math.min(2,q.spacing*.001));
         return {pos:sub(mul(q.up,R+q.height+lift),g.origin),spacing:q.spacing};
       };
-      const budget=mobile?9000:22000;
+      const budget=smartGridOn()?(mobile?Math.min(9000,gridDetailPreset().budget):gridDetailPreset().budget):mobile?9000:22000;
       function refine(a,A,b,B,depth){
         const mid=(a+b)*.5,M=sample(mid),span=Math.hypot(...sub(B.pos,A.pos));
         const error=Math.hypot(...sub(M.pos,mul(add(A.pos,B.pos),.5)));
@@ -4853,7 +4930,7 @@ function buildGrid(i, p, g = gridBuffers[i], groundOnly = false, requested = gri
       }
     }
   }
-  if (gridLabelsVisible(i) && (!groundOnly || cfg.gridGroundLabels && cfg.gridGroundLabelEnabled[i])) {
+  if (gridLabelsVisible(i) && (!groundOnly || cfg.gridGroundLabels && gridGroundLabelTierEnabled(i))) {
     let layouts = new Map(), columns = new Map();
     for (let {
       sp,
@@ -4939,45 +5016,13 @@ function buildGrid(i, p, g = gridBuffers[i], groundOnly = false, requested = gri
       }
     }
     for (let col of columns.values()) {
-      let surface = col.surface, groundMetres = Math.round(surface), ground = groundOnly && cfg.gridGroundLabels && cfg.gridGroundLabelEnabled[i] && col.ground;
+      let surface = col.surface, groundMetres = Math.round(surface), ground = groundOnly && cfg.gridGroundLabels && gridGroundLabelTierEnabled(i) && col.ground;
       if (ground) labelAt(col, surface + .06, groundMetres, true);
       for (let alt of col.levels) {
         if (alt < surface || alt === 0 && surface > .02 || ground && Math.abs(alt - surface) < .5) continue;
         if (alt === 0) continue;
         labelAt(col, alt, alt);
       }
-    }
-    // Midpoint distance labels use the chart edge actually drawn: small-circle
-    // east/west arcs and meridian north/south arcs, on the same altitude shell.
-    // Terrain labels measure its projection onto sea level, not the hiking path.
-    const edgeKeys=new Set();
-    function edgeLabel(a,b,alt,ground){
-      const x=a.xx,z=a.zz,xx=b.xx,zz=b.zz,midX=(x+xx)/2,midZ=(z+zz)/2;
-      const key="edge:"+[x,z,xx,zz,ground?"ground":alt].join(",");
-      if(edgeKeys.has(key))return;edgeKeys.add(key);
-      const B=basis(midX,midZ),axis=x===xx?2:0;
-      const length=gridArcLength(x,z,xx,zz,ground?0:alt,R);
-      if(length<.5)return;
-      const surface=ground?gridSurfaceMesh(B[1],step/16).height:terrainDir(B[1],step/16);
-      if(!ground && alt<surface)return;
-      const h=ground?surface+Math.max(.12,Math.min(2,step*.0001)):alt;
-      const c=sub(mul(B[1],R+h),g.origin);
-      const str=gridLengthText(length),start=labels.length/labelFloats;
-      const tangent=B[axis];
-      emitLabel(c,str,.70,.67,0,ground,ctx.measureText(str).width*.70/128,tangent);
-      if(labels.length/labelFloats>start){
-        g.labelKeys.add(key);g.labelGroups.push({key,start,end:labels.length/labelFloats,ground,alt,xx:midX,zz:midZ});
-      }
-    }
-    for(const {sp,xs,zs,inner} of layers){
-      function pair(x,z,xx,zz){
-        const a=columns.get(x+","+z),b=columns.get(xx+","+zz);if(!a||!b)return;
-        if(inner && Math.abs(x)<=inner && Math.abs(z)<=inner && Math.abs(xx)<=inner && Math.abs(zz)<=inner)return;
-        if(groundOnly){if(cfg.gridSurfaceLines&&a.ground&&b.ground)edgeLabel(a,b,0,true);}
-        else for(const alt of a.levels)if(b.levels.has(alt))edgeLabel(a,b,alt,false);
-      }
-      for(const x of xs)for(let j=1;j<zs.length;j++)pair(x,zs[j-1],x,zs[j]);
-      for(const z of zs)for(let j=1;j<xs.length;j++)pair(xs[j-1],z,xs[j],z);
     }
   }
   gl.bindBuffer(gl.ARRAY_BUFFER, g.line);
@@ -5059,7 +5104,7 @@ function gridFocus(eye, rot, p, zoom) {
 }
 
 function drawGrid(p, eye, rot, proj, w, h, zoom = 1) {
-  if (!cfg.grid || cfg.master <= 0) return;
+  if (!cfg.grid || gridMasterOpacity() <= 0) return;
   const pr = sub(world([ p.x, p.y, p.z ]), eye), pixelScale = proj[5] * h * .5, cssScale = pixelScale / Math.max(1, h / Math.max(1, canvas.clientHeight)), focus = gridFocus(eye, rot, p, zoom), worldKey = updateWorldKey(), groundH = groundHeight(p.x, p.z), entries = [];
   let nearbyGroundMax = groundH, nearbyGroundMin = groundH;
   const terrainProbe = Math.min(100, Math.max(3, Math.abs(p.y - groundH) * .4));
@@ -5111,7 +5156,7 @@ function drawGrid(p, eye, rot, proj, w, h, zoom = 1) {
     if (!gridTierEnabled(i)) continue;
     const step = gridSizes[i], air = gridOpacity(i, p.speed), ground = groundGridOpacity(i, p.speed), ar = gridRange(i, p.speed), gr = groundGridRange(i, p.speed);
     addEntry(i, gridBuffers, p, false, air, 0, ar, ar);
-    if ((cfg.gridSurfaceLines || cfg.labels && cfg.gridGroundLabels && cfg.gridGroundLabelEnabled[i]) && Math.max(0, p.y - cfg.maxHeight) <= gr * step && groundClearance <= gr * step * 2.5) addEntry(i, groundGridBuffers, {
+    if ((cfg.gridSurfaceLines || cfg.labels && cfg.gridGroundLabels && gridGroundLabelTierEnabled(i)) && Math.max(0, p.y - cfg.maxHeight) <= gr * step && groundClearance <= gr * step * 2.5) addEntry(i, groundGridBuffers, {
       x: p.x,
       y: groundH,
       z: p.z
@@ -5119,7 +5164,7 @@ function drawGrid(p, eye, rot, proj, w, h, zoom = 1) {
     if (!focus) continue;
     const strength = smooth((zoom - 1) / 2), px = cssScale * step / Math.max(.2, focus.dist), opt = opticalGridFactor(i, px) * strength;
     if (opt < .015) continue;
-    const airMotion = cfg.gridOpticalOverride[i] ? Math.max(cfg.gridOpacityMin[i], cfg.gridOpacityMax[i]) * cfg.master : air, groundMotion = cfg.gridOpticalOverride[i] ? cfg.gridGroundOpacity[i] * cfg.master : ground;
+    const smart = smartGridOn(), airMotion = cfg.gridOpticalOverride[i] ? smart ? cfg.gridMaxOpacity : Math.max(cfg.gridOpacityMin[i], cfg.gridOpacityMax[i]) * cfg.master : air, groundMotion = cfg.gridOpticalOverride[i] ? smart ? cfg.gridMaxOpacity : cfg.gridGroundOpacity[i] * cfg.master : ground;
     if (cfg.gridOpticalAir[i] && (focus.dist > ar * step * .9 || air < .005)) {
       const c = chart(focus.sky);
       if (c[1] > 0) addEntry(i, zoomAirBuffers, {
@@ -5128,7 +5173,7 @@ function drawGrid(p, eye, rot, proj, w, h, zoom = 1) {
         z: c[2]
       }, false, airMotion * opt, 1, 4, 4, true);
     }
-    if (focus.hit && cfg.gridOpticalGround[i] && cfg.gridGroundEnabled[i] && (cfg.gridSurfaceLines || cfg.labels && cfg.gridGroundLabels && cfg.gridGroundLabelEnabled[i]) && (focus.dist > gr * step * .9 || ground < .005)) {
+    if (focus.hit && cfg.gridOpticalGround[i] && gridGroundTierEnabled(i) && (cfg.gridSurfaceLines || cfg.labels && cfg.gridGroundLabels && gridGroundLabelTierEnabled(i)) && (focus.dist > gr * step * .9 || ground < .005)) {
       const c = chart(focus.hit);
       addEntry(i, zoomGroundBuffers, {
         x: c[0],
@@ -5167,7 +5212,7 @@ function drawGrid(p, eye, rot, proj, w, h, zoom = 1) {
     gl.uniform1f(gp.u.opacity, e.opacity);
     gl.uniform3fv(gp.u.playerRel, e.rel);
     gl.uniform3fv(gp.u.tileRel, tile);
-    let higher = tierWeights(e).map((v, j) => j > i ? clamp(v / Math.max(.001, cfg.master), 0, 1) : 0);
+    let higher = tierWeights(e).map((v, j) => j > i ? gridSmart && !e.remote ? v > .005 ? smartTier(e.ground, j).vis : 0 : clamp(v / Math.max(.001, cfg.master), 0, 1) : 0);
     gl.uniform4fv(gp.u.higher, higher.slice(0, 4));
     gl.uniform4fv(gp.u.higherExtra, higher.slice(4, 8));
     gl.uniform3fv(gp.u.color, gridColor(i));
@@ -5222,7 +5267,7 @@ function drawGrid(p, eye, rot, proj, w, h, zoom = 1) {
           g
         } = e;
         if (Number(e.ground) !== pass || !g.labelCount || !gridLabelsVisible(i)) continue;
-        const opacity = clamp(e.opacity * cfg.labelOpacityMultiplier, 0, 1);
+        const smartLabel = gridSmart && !e.remote ? smartTier(e.ground, i).label / Math.max(.001, smartTier(e.ground, i).vis) : 1, opacity = clamp(e.opacity * smartLabel * cfg.labelOpacityMultiplier, 0, 1);
         if (opacity < .003) continue;
         gl.uniform1fv(lp.u["tierOpacity[0]"], tierWeights(e).map((v, j) => gridLabelsVisible(j) ? clamp(v * cfg.labelOpacityMultiplier, 0, 1) : 0));
         gl.uniform1fv(lp.u["tierRange[0]"], gridSizes.map((step, j) => (()=>{const q=entries.find(q => q.buffers === e.buffers && q.i === j);return q ? labelFar(q) : step})()));
@@ -5788,6 +5833,7 @@ function render(dt = 0) {
     canvas.width = w;
     canvas.height = h;
   }
+  updateSmartGrid(active ? p : null);
   if (active) beginGroundDepth(w, h, p); else groundDepthReady = false;
   gl.viewport(0, 0, w, h);
   gl.clearColor(.68, .76, .8, 1);
@@ -6564,60 +6610,104 @@ function buildSettings() {
   range(geo, "Valley carving", 0, 1, .05, () => cfg.valleyCarving, v => cfg.valleyCarving = v, v => Math.round(v * 100) + "%");
   range(geo, "Domain warp", 0, 1.5, .05, () => cfg.terrainWarp, v => cfg.terrainWarp = v, v => Math.round(v * 100) + "%");
   small(geo, "Layered spherical Perlin heightfield with warped ridges, mountain belts, carved valleys and fine rock relief. A multi-candidate search selects a natural high point near the configured elevation ceiling; selected high points have asymmetric rocky launch ledges with snow on gentler high-altitude surfaces.");
-  let global = field("Grid · global");
+  let global = field("Grid");
   global.className = "grid-global";
-  select(global, "Grid visibility mode", [ [ "auto", "Automatic · crossing time" ], [ "manual", "Manual · highest configured opacity" ] ], () => cfg.gridMode, v => cfg.gridMode = v);
-  check(global, "Enable altitude lattice", () => cfg.grid, v => cfg.grid = v);
-  check(global, "Master altitude labels", () => cfg.labels, v => cfg.labels = v);
+  const smartGrid = smartGridOn(), resetGridBuffers = () => {
+    for (let g of allGridBuffers) g.key = "";
+  };
+  select(global, "Grid mode", [ [ "smart", "Smart · automatic (recommended)" ], [ "auto", "Advanced · per-scale crossing time" ], [ "manual", "Manual · per-scale fixed opacity" ] ], () => cfg.gridMode, v => {
+    cfg.gridMode = v;
+    resetGridBuffers();
+    buildSettings();
+  });
+  check(global, "Show grid", () => cfg.grid, v => cfg.grid = v);
   check(global, "Terrain-following surface grid", () => cfg.gridSurfaceLines, v => {
     cfg.gridSurfaceLines = v;
-    for (let g of allGridBuffers) g.key = "";
+    resetGridBuffers();
   });
+  check(global, "Altitude labels", () => cfg.labels, v => cfg.labels = v);
   check(global, "Ground elevation labels", () => cfg.gridGroundLabels, v => {
     cfg.gridGroundLabels = v;
-    for (let g of allGridBuffers) g.key = "";
+    resetGridBuffers();
   });
   check(global, "Relative altitude sublabels", () => cfg.gridRelativeLabels, v => {
     cfg.gridRelativeLabels = v;
-    for (let g of allGridBuffers) g.key = "";
-  });
-  small(global, "Individual label checkboxes remain saved even when master labels are off. Relative sublabels show the signed height of each grid marker relative to the original summit spawn.");
-  range(global, "Master opacity", 0, 1, .01, () => cfg.master, v => cfg.master = v, v => Math.round(v * 100) + "%");
-  range(global, "Label opacity multiplier", 0, 3, .05, () => cfg.labelOpacityMultiplier, v => cfg.labelOpacityMultiplier = v, v => v.toFixed(2) + "×");
-  range(global, "Maximum label screen size", 24, 144, 2, () => cfg.labelMaxPixels, v => cfg.labelMaxPixels = v, v => v + " px");
-  small(global, "Each vertex has one camera-facing altitude label above the intersection and a half-size spawn-relative altitude below. Ground-contact pairs sit just above the surface, with exact ground elevation. Continuous terrain-following lines retain their grid color, width, opacity and highest-visible-tier ownership.");
-  small(global, "Crossing time = cell size / total 3-D speed. Short times mean fast travel. A 2 m/s reference keeps grids useful at rest. Ground distance and optical detail have independent controls.");
-  buttons(global, [ [ 0, "Reset grid visibility defaults" ] ], () => {
-    for (const k of [ "gridTimeFast", "gridTimeFullFast", "gridTimeFullSlow", "gridTimeSlow", "gridOpacityMin", "gridOpacityMax", "gridOpacityBelow", "gridOpacityAbove", "gridGroundEnabled", "gridGroundLabelEnabled", "gridGroundMode", "gridGroundNear", "gridGroundFar", "gridGroundOpacity", "gridOpticalAir", "gridOpticalGround", "gridOpticalMinPx", "gridOpticalFullPx", "gridOpticalMaxPx", "gridOpticalOverride", "gridMode", "ranges", "gridRangeMin" ]) cfg[k] = JSON.parse(JSON.stringify(defaults[k]));
-    buildSettings();
+    resetGridBuffers();
   });
   let comparison = document.createElement("div");
   comparison.className = "grid-comparison";
-  body.appendChild(comparison);
-  function applyGridColumns() {
-    if (cfg.settingsColumnsMode === "manual") comparison.style.setProperty("--manual-grid-cols", String(cfg.settingsColumns)); else comparison.style.removeProperty("--manual-grid-cols");
-    columnSlider.i.disabled = cfg.settingsColumnsMode !== "manual";
+  if (smartGrid) {
+    const percent = v => Math.round(v * 100) + "%";
+    small(global, "Smart grid picks the useful scales for you. Each colour is ten times the one before (1 m, 10 m, 100 m, 1 km …). A scale fades out when its lines stream past too fast to read, or when it would be too dense to see from your height, and faded scales are not built at all.");
+    let maxControl, minControl;
+    maxControl = range(global, "Maximum opacity", 0, 1, .01, () => cfg.gridMaxOpacity, v => {
+      cfg.gridMaxOpacity = v;
+      if (cfg.gridMinOpacity > v) {
+        cfg.gridMinOpacity = v;
+        minControl.refresh();
+      }
+    }, percent);
+    minControl = range(global, "Minimum opacity", 0, 1, .01, () => cfg.gridMinOpacity, v => {
+      cfg.gridMinOpacity = v;
+      if (cfg.gridMaxOpacity < v) {
+        cfg.gridMaxOpacity = v;
+        maxControl.refresh();
+      }
+    }, percent);
+    small(global, "The scale that matters most right now draws at maximum opacity; larger scales step down toward minimum.");
+    range(global, "Fade a scale once it passes faster than", 1, 30, .5, () => cfg.gridFadeSpeed, v => cfg.gridFadeSpeed = v, v => v + " cells/s · 10 m grid halves at " + fmt(v * 36) + " km/h");
+    small(global, "Lower values clear fine lines sooner as you speed up.");
+    range(global, "Scales shown at once", 1, 4, 1, () => cfg.gridVisibleScales, v => cfg.gridVisibleScales = v, v => v + (v === 1 ? " scale" : " scales"));
+    select(global, "Grid detail", [ [ "low", "Low · fastest" ], [ "balanced", "Balanced" ], [ "high", "High · reaches farther" ] ], () => cfg.gridDetail, v => {
+      cfg.gridDetail = v;
+      resetGridBuffers();
+    });
+    small(global, "Detail sets how far each scale reaches around you. Lower it if the grid costs frame rate.");
+    range(global, "Label opacity", 0, 3, .05, () => cfg.labelOpacityMultiplier, v => cfg.labelOpacityMultiplier = v, v => v.toFixed(2) + "×");
+    range(global, "Maximum label screen size", 24, 144, 2, () => cfg.labelMaxPixels, v => cfg.labelMaxPixels = v, v => v + " px");
+    buttons(global, [ [ 0, "Reset smart grid defaults" ] ], () => {
+      for (const k of [ "gridMinOpacity", "gridMaxOpacity", "gridFadeSpeed", "gridVisibleScales", "gridDetail", "labelOpacityMultiplier", "labelMaxPixels" ]) cfg[k] = defaults[k];
+      resetGridBuffers();
+      buildSettings();
+    });
+    small(global, "Colours and per-scale tuning are in the Advanced and Manual modes.");
+  } else {
+    small(global, "Individual label checkboxes remain saved even when master labels are off. Relative sublabels show the signed height of each grid marker relative to the original summit spawn.");
+    range(global, "Master opacity", 0, 1, .01, () => cfg.master, v => cfg.master = v, v => Math.round(v * 100) + "%");
+    range(global, "Label opacity multiplier", 0, 3, .05, () => cfg.labelOpacityMultiplier, v => cfg.labelOpacityMultiplier = v, v => v.toFixed(2) + "×");
+    range(global, "Maximum label screen size", 24, 144, 2, () => cfg.labelMaxPixels, v => cfg.labelMaxPixels = v, v => v + " px");
+    small(global, "Each vertex has one camera-facing altitude label above the intersection and a half-size spawn-relative altitude below. Ground-contact pairs sit just above the surface, with exact ground elevation. Continuous terrain-following lines retain their grid color, width, opacity and highest-visible-tier ownership.");
+    small(global, "Crossing time = cell size / total 3-D speed. Short times mean fast travel. A 2 m/s reference keeps grids useful at rest. Ground distance and optical detail have independent controls.");
+    buttons(global, [ [ 0, "Reset grid visibility defaults" ] ], () => {
+      for (const k of [ "gridTimeFast", "gridTimeFullFast", "gridTimeFullSlow", "gridTimeSlow", "gridOpacityMin", "gridOpacityMax", "gridOpacityBelow", "gridOpacityAbove", "gridGroundEnabled", "gridGroundLabelEnabled", "gridGroundMode", "gridGroundNear", "gridGroundFar", "gridGroundOpacity", "gridOpticalAir", "gridOpticalGround", "gridOpticalMinPx", "gridOpticalFullPx", "gridOpticalMaxPx", "gridOpticalOverride", "gridMode", "ranges", "gridRangeMin" ]) cfg[k] = JSON.parse(JSON.stringify(defaults[k]));
+      buildSettings();
+    });
+    body.appendChild(comparison);
+    function applyGridColumns() {
+      if (cfg.settingsColumnsMode === "manual") comparison.style.setProperty("--manual-grid-cols", String(cfg.settingsColumns)); else comparison.style.removeProperty("--manual-grid-cols");
+      columnSlider.i.disabled = cfg.settingsColumnsMode !== "manual";
+    }
+    select(global, "Grid card layout", [ [ "auto", "Automatic · 1 / 2 / 4 / 8 columns" ], [ "manual", "Manual column count" ] ], () => cfg.settingsColumnsMode, v => {
+      cfg.settingsColumnsMode = v;
+      applyGridColumns();
+    });
+    let columnSlider = range(global, "Grid cards per row", 1, 8, 1, () => cfg.settingsColumns, v => {
+      cfg.settingsColumns = v;
+      applyGridColumns();
+    }, v => v + " columns");
+    columnSlider.i.id = "gridColumnsSlider";
+    buttons(global, [ [ 1, "1" ], [ 2, "2" ], [ 4, "4" ], [ 7, "7" ], [ 8, "8" ] ], v => {
+      cfg.settingsColumns = v;
+      cfg.settingsColumnsMode = "manual";
+      buildSettings();
+    });
+    small(global, "Copy to all transfers time and distance settings across every scale. Optical detail uses field of view and a bounded camera-focus patch.");
+    applyGridColumns();
+    buttons(global, [ [ 0, "Restore default grid colors" ] ], () => {
+      cfg.gridHex = defaults.gridHex.slice();
+      buildSettings();
+    });
   }
-  select(global, "Grid card layout", [ [ "auto", "Automatic · 1 / 2 / 4 / 8 columns" ], [ "manual", "Manual column count" ] ], () => cfg.settingsColumnsMode, v => {
-    cfg.settingsColumnsMode = v;
-    applyGridColumns();
-  });
-  let columnSlider = range(global, "Grid cards per row", 1, 8, 1, () => cfg.settingsColumns, v => {
-    cfg.settingsColumns = v;
-    applyGridColumns();
-  }, v => v + " columns");
-  columnSlider.i.id = "gridColumnsSlider";
-  buttons(global, [ [ 1, "1" ], [ 2, "2" ], [ 4, "4" ], [ 7, "7" ], [ 8, "8" ] ], v => {
-    cfg.settingsColumns = v;
-    cfg.settingsColumnsMode = "manual";
-    buildSettings();
-  });
-  small(global, "Copy to all transfers time and distance settings across every scale. Optical detail uses field of view and a bounded camera-focus patch.");
-  applyGridColumns();
-  buttons(global, [ [ 0, "Restore default grid colors" ] ], () => {
-    cfg.gridHex = defaults.gridHex.slice();
-    buildSettings();
-  });
   const speedLimit = MAX_CONFIG_SPEED, speedStopsUI = [ 0 ];
   for (let [ end, step ] of [ [ 20, 1 ], [ 100, 5 ], [ 500, 10 ], [ 1e3, 50 ], [ 5e3, 100 ], [ 1e4, 250 ], [ 5e4, 500 ], [ 1e5, 1e3 ], [ 25e4, 5e3 ], [ 1e6, 25e3 ], [ 5e6, 1e5 ], [ 1e7, 25e4 ], [ 5e7, 1e6 ], [ 1e8, 25e5 ], [ 25e7, 5e6 ], [ 1e9, 25e6 ], [ 5e9, 1e8 ], [ 1e10, 25e7 ], [ MAX_CONFIG_SPEED, 5e8 ] ]) for (let v = speedStopsUI.at(-1) + step; v <= end; v += step) speedStopsUI.push(v);
   for (let v of [ LIGHT_SPEED, 2 * LIGHT_SPEED, 5 * LIGHT_SPEED, 10 * LIGHT_SPEED, 25 * LIGHT_SPEED, 50 * LIGHT_SPEED, MAX_CONFIG_SPEED ]) speedStopsUI.push(v);
@@ -6709,7 +6799,7 @@ function buildSettings() {
     refresh();
     return refresh;
   }
-  for (let i = 0; i < gridSizes.length; i++) {
+  for (let i = 0; i < (smartGrid ? 0 : gridSizes.length); i++) {
     let f = document.createElement("fieldset"), legend = document.createElement("legend");
     legend.textContent = formatDistance(gridSizes[i]);
     f.appendChild(legend);
