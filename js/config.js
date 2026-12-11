@@ -47,6 +47,8 @@ export const defaults = {
   "mountainRuggedness": .85,
   "valleyCarving": .72,
   "terrainWarp": .65,
+  "erosion": 1,
+  "terrainAutoWidth": true,
   "climbSlope": 40,
   "slideSlope": 45,
   "crashSlope": 65,

@@ -68,6 +68,7 @@ const numberLimits = {
   trailSeconds: [ .5, 180 ],
   trailOpacity: [ 0, 1 ],
   ribbonWidth: [ .2, 8 ],
+  erosion: [ 0, 3 ],
   flightModelVersion: [ 1, 1 ],
   airDensity0: [ 0, 5 ],
   airScaleHeight: [ 1e3, 4e4 ],
@@ -535,6 +536,113 @@ function perlin3(x, y, z) {
   }
   return mix(mix(mix(g(0, 0, 0), g(1, 0, 0), u), mix(g(0, 1, 0), g(1, 1, 0), u), v), mix(mix(g(0, 0, 1), g(1, 0, 1), u), mix(g(0, 1, 1), g(1, 1, 1), u), v), w);
 }
+// Gradient components for a hashed corner, matching grad3() (no allocation).
+function gradX(h) {
+  const a = h & 15;
+  return (a < 8 ? a & 1 ? -1 : 1 : 0) + (a === 12 || a === 14 ? a & 2 ? -1 : 1 : 0);
+}
+
+function gradY(h) {
+  const a = h & 15;
+  return (a >= 8 ? a & 1 ? -1 : 1 : 0) + (a < 4 ? a & 2 ? -1 : 1 : 0);
+}
+
+function gradZ(h) {
+  const a = h & 15;
+  return a >= 4 && a !== 12 && a !== 14 ? a & 2 ? -1 : 1 : 0;
+}
+
+// 3D Perlin noise with its analytic gradient, written into out = [value, d/dx, d/dy, d/dz].
+const perlinOut = [ 0, 0, 0, 0 ];
+function perlin3d(x, y, z, out = perlinOut) {
+  const X = Math.floor(x), Y = Math.floor(y), Z = Math.floor(z), fx = x - X, fy = y - Y, fz = z - Z;
+  const ux = fade(fx), uy = fade(fy), uz = fade(fz), dux = 30 * fx * fx * (fx * (fx - 2) + 1), duy = 30 * fy * fy * (fy * (fy - 2) + 1), duz = 30 * fz * fz * (fz * (fz - 2) + 1);
+  const ha = hash3(X, Y, Z), hb = hash3(X + 1, Y, Z), hc = hash3(X, Y + 1, Z), hd = hash3(X + 1, Y + 1, Z), he = hash3(X, Y, Z + 1), hf = hash3(X + 1, Y, Z + 1), hg = hash3(X, Y + 1, Z + 1), hh = hash3(X + 1, Y + 1, Z + 1);
+  const ax = gradX(ha), ay = gradY(ha), az = gradZ(ha), bx = gradX(hb), by = gradY(hb), bz = gradZ(hb), cx = gradX(hc), cy = gradY(hc), cz = gradZ(hc), dx = gradX(hd), dy = gradY(hd), dz = gradZ(hd);
+  const ex = gradX(he), ey = gradY(he), ez = gradZ(he), fx2 = gradX(hf), fy2 = gradY(hf), fz2 = gradZ(hf), gx = gradX(hg), gy = gradY(hg), gz = gradZ(hg), hx = gradX(hh), hy = gradY(hh), hz = gradZ(hh);
+  const va = ax * fx + ay * fy + az * fz, vb = bx * (fx - 1) + by * fy + bz * fz, vc = cx * fx + cy * (fy - 1) + cz * fz, vd = dx * (fx - 1) + dy * (fy - 1) + dz * fz;
+  const ve = ex * fx + ey * fy + ez * (fz - 1), vf = fx2 * (fx - 1) + fy2 * fy + fz2 * (fz - 1), vg = gx * fx + gy * (fy - 1) + gz * (fz - 1), vh = hx * (fx - 1) + hy * (fy - 1) + hz * (fz - 1);
+  const k1 = vb - va, k2 = vc - va, k3 = ve - va, k4 = va - vb - vc + vd, k5 = va - vc - ve + vg, k6 = va - vb - ve + vf, k7 = -va + vb + vc - vd + ve - vf - vg + vh;
+  const uxy = ux * uy, uyz = uy * uz, uzx = uz * ux, uxyz = uxy * uz;
+  out[0] = va + ux * k1 + uy * k2 + uz * k3 + uxy * k4 + uyz * k5 + uzx * k6 + uxyz * k7;
+  out[1] = ax + ux * (bx - ax) + uy * (cx - ax) + uz * (ex - ax) + uxy * (ax - bx - cx + dx) + uyz * (ax - cx - ex + gx) + uzx * (ax - bx - ex + fx2) + uxyz * (-ax + bx + cx - dx + ex - fx2 - gx + hx) + dux * (k1 + uy * k4 + uz * k6 + uyz * k7);
+  out[2] = ay + ux * (by - ay) + uy * (cy - ay) + uz * (ey - ay) + uxy * (ay - by - cy + dy) + uyz * (ay - cy - ey + gy) + uzx * (ay - by - ey + fy2) + uxyz * (-ay + by + cy - dy + ey - fy2 - gy + hy) + duy * (k2 + uz * k5 + ux * k4 + uzx * k7);
+  out[3] = az + ux * (bz - az) + uy * (cz - az) + uz * (ez - az) + uxy * (az - bz - cz + dz) + uyz * (az - cz - ez + gz) + uzx * (az - bz - ez + fz2) + uxyz * (-az + bz + cz - dz + ez - fz2 - gz + hz) + duz * (k3 + ux * k6 + uy * k5 + uxy * k7);
+  return out;
+}
+
+// Horizontal size of mountains grows with the height ceiling (reference: an
+// Earth-like 8,849 m), so taller worlds get broad massifs instead of needles.
+function terrainWidthScale() {
+  return cfg.terrainAutoWidth === false ? 1 : clamp(Math.max(1, cfg.maxHeight) / 8849, .25, 40);
+}
+
+function terrainScaleEff() {
+  return Math.max(.1, Math.min(cfg.terrainScale * terrainWidthScale(), radius() * .35));
+}
+
+// The seeded spot of the world's highest massif: of 256 seeded spots away
+// from the poles, the inland one lying on a major mountain belt in its
+// tallest stretch. Cached per world.
+var peakCacheKey = [], peakCacheDir = null;
+function peakDirection() {
+  const k = peakCacheKey;
+  if (peakCacheDir && k[0] === cfg.seed && k[1] === radius() && k[2] === cfg.terrainScale && k[3] === cfg.landBias && k[4] === cfg.coastDetail && k[5] === cfg.coastOctaves && k[6] === cfg.coastPersistence && k[7] === cfg.coastLacunarity && k[8] === cfg.maxHeight && k[9] === cfg.terrainAutoWidth) return peakCacheDir;
+  const key = [ cfg.seed, radius(), cfg.terrainScale, cfg.landBias, cfg.coastDetail, cfg.coastOctaves, cfg.coastPersistence, cfg.coastLacunarity, cfg.maxHeight, cfg.terrainAutoWidth ];
+  const R = radius(), majorW = Math.min(R * .5, 3e6 * terrainWidthScale());
+  let best = null, score = -Infinity;
+  for (let i = 0; i < 256; i++) {
+    const lon = hash3(911 + i, 17, 3) / 4294967296 * Math.PI * 2, lat = (hash3(37, 911 + i, 5) / 4294967296 * 2 - 1) * .85, d = [ Math.sin(lon) * Math.cos(lat), Math.sin(lat), Math.cos(lon) * Math.cos(lat) ];
+    // Coarse continental field only (fine coastline detail is irrelevant here).
+    const c = continentalField(d, R * .02), onBelt = 1 - clamp(Math.abs(geoNoise(d, majorW, 2)) / .12, 0, 1), tall = clamp(geoNoise(d, majorW * .35, 8) * .8 + .5, 0, 1);
+    const sc = (c > .25 ? 2 : -2) + Math.min(c, .7) + 1.5 * onBelt + tall;
+    if (sc > score) {
+      score = sc;
+      best = d;
+    }
+  }
+  peakCacheKey = key;
+  peakCacheDir = best;
+  return best;
+}
+
+// Radius of the highest massif's base: about 6x its height, like the
+// Himalayan giants' average flank slopes.
+function peakMassifRadius() {
+  return Math.min(radius() * .3, Math.max(terrainScaleEff() * 4, Math.max(1, cfg.maxHeight) * 6));
+}
+
+// Ridged, erosion-damped mountains: each octave's contribution shrinks where
+// the slopes accumulated so far are steep, leaving smooth valley floors and
+// sharp, detailed ridges - the look of eroded terrain.
+function erodedRidges(wd, scale, spacing, octaves) {
+  const R = radius(), erosion = cfg.erosion ?? 1;
+  let sum = 0, total = 0, amp = 1, f = scale * 1.65, weight = 1, sx = 0, sy = 0, sz = 0;
+  for (let i = 0; i < octaves; i++) {
+    const gate = geoBand(f, spacing);
+    total += amp;
+    if (gate > 0) {
+      const k = R / Math.max(.02, f), o = 10 + i, n = perlin3d(wd[0] * k + 13.71 + o * 19.19, wd[1] * k - 28.13 + o * 7.37, wd[2] * k + 41.91 - o * 11.53);
+      const a = Math.abs(n[0]) * 1.65, r0 = Math.max(0, 1 - roundedRidgeAbs(n[0] * 1.65, f)), r = r0 * r0;
+      // Derivative of the ridge, projected onto the sphere's surface.
+      const dr = a < 1 ? -2 * r0 * 1.65 * Math.sign(n[0]) : 0;
+      let gx = n[1] * dr, gy = n[2] * dr, gz = n[3] * dr;
+      const radialPart = gx * wd[0] + gy * wd[1] + gz * wd[2];
+      gx -= radialPart * wd[0];
+      gy -= radialPart * wd[1];
+      gz -= radialPart * wd[2];
+      sum += amp * gate * (r - .42) * weight / (1 + erosion * .35 * (sx * sx + sy * sy + sz * sz));
+      sx += gx * amp * gate;
+      sy += gy * amp * gate;
+      sz += gz * amp * gate;
+      weight = mix(.4, 1, clamp(r * 1.4, 0, 1));
+    }
+    f /= cfg.lacunarity;
+    amp *= cfg.persistence;
+  }
+  return sum / Math.max(total, .01);
+}
+
 // Continuous spherical heightfield. All wavelengths are physical metres (scaled on miniature planets).
 // Sample on the unit sphere, rather than a longitude/latitude image, to avoid pole and face seams.
 
@@ -571,33 +679,52 @@ function continentalField(d, spacing = 0) {
 
 function rawTerrain(d, spacing = 0) {
   spacing = Math.max(spacing, terrainMinSpacing());
-  let R = radius(), S = Math.min(1, R / 1e5), scale = Math.max(.1, Math.min(cfg.terrainScale, R * .35)), rough = cfg.mountainRuggedness, warp = cfg.terrainWarp, detail = cfg.terrainDetail;
+  let R = radius(), scale = terrainScaleEff(), rough = cfg.mountainRuggedness, warp = cfg.terrainWarp, detail = cfg.terrainDetail;
+  // The highest massif, placed deep inside a continent; it carries a low pedestal.
+  const P = peakDirection(), Wp = peakMassifRadius(), pd = R * Math.hypot(d[0] - P[0], d[1] - P[1], d[2] - P[2]);
+  const massif = pd < Wp ? 1 - smooth(clamp(pd / Wp, 0, 1)) : 0;
   let coast = continentalField(d, spacing);
   let land = smooth(clamp(coast / .23, 0, 1));
   if (land <= 0) return 0;
-  let rangeW = Math.min(R * .32, scale * 5.5), regional = geoNoise(d, rangeW, 3), belt = smooth(clamp((regional + .32) / .75, 0, 1)), rangeMask = .12 + .88 * belt;
-  // Domain warp bends ranges into irregular connected mountain chains instead of isolated cones.
-  let wamp = warp * scale * .31 / R, wavelength = scale * 1.7, wd = norm([ d[0] + wamp * geoNoise(d, wavelength, 4), d[1] + wamp * geoNoise(d, wavelength, 5), d[2] + wamp * geoNoise(d, wavelength, 6) ]);
-  let ridge = 0, rolling = 0, total = 0, amp = 1, f = scale * 1.65, weight = 1;
-  let count = Math.max(3, cfg.octaves);
-  for (let i = 0; i < count; i++) {
-    let gate = geoBand(f, spacing), n = gate > 0 ? geoNoise(wd, f, 10 + i) : 0, sharp = 1 - roundedRidgeAbs(n * 1.65, f), r = Math.max(0, sharp);
-    r *= r;
-    let ridgeValue = (r - .42) * weight;
-    ridge += amp * ridgeValue * gate;
-    rolling += amp * n * gate;
-    total += amp;
-    weight = mix(.4, 1, clamp(r * 1.4, 0, 1));
-    f /= cfg.lacunarity;
-    amp *= cfg.persistence;
+  // Domain warp bends the ranges into long irregular curves.
+  let wamp = warp * scale * .55 / R, wavelength = scale * 3.4, wd = norm([ d[0] + wamp * geoNoise(d, wavelength, 4), d[1] + wamp * geoNoise(d, wavelength, 5), d[2] + wamp * geoNoise(d, wavelength, 6) ]);
+  // Three levels, like Earth: a few major mountain belts thousands of km long
+  // (the zero lines of continental-scale noise), individual ranges packed
+  // inside them (finer zero lines), and low minor ranges elsewhere.
+  let majorW = Math.min(R * .5, 3e6 * terrainWidthScale()), mk = R / majorW, nd = perlin3d(wd[0] * mk + 13.71 + 2 * 19.19, wd[1] * mk - 28.13 + 2 * 7.37, wd[2] * mk + 41.91 - 2 * 11.53), n1 = nd[0];
+  let major = 1 - smooth(clamp((Math.abs(n1) - .02) / .14, 0, 1)), plate = smooth(clamp((.34 - Math.abs(n1)) / .22, 0, 1));
+  // Distance across the belt (metres) from the noise value and its surface slope;
+  // inside major belts the ranges run parallel to the belt at this distance.
+  let gr = nd[1] * wd[0] + nd[2] * wd[1] + nd[3] * wd[2], gt = Math.hypot(nd[1] - gr * wd[0], nd[2] - gr * wd[1], nd[3] - gr * wd[2]), across = n1 / Math.max(.05, gt) * majorW;
+  let beltW = Math.min(R * .45, scale * 11), bn = geoNoise(wd, beltW, 3), bn2 = geoNoise(wd, beltW * .42, 7);
+  let core = 1 - smooth(clamp((Math.abs(bn) - .05) / .2, 0, 1)), spur = (1 - smooth(clamp((Math.abs(bn2) - .03) / .15, 0, 1))) * .6 * smooth(clamp((.5 - Math.abs(bn)) / .3, 0, 1));
+  let ranges = Math.max(core, spur);
+  if (major > 0) {
+    // Parallel crests about 4 feature-scales apart, wandering along the belt.
+    let rs = scale * 4, phase = geoNoise(wd, scale * 30, 33) * 1.1 + geoNoise(wd, scale * 4, 34) * .35, crest = Math.pow(1 - Math.abs(Math.sin(Math.PI * across / rs + phase)), 1.6);
+    ranges = mix(ranges, Math.max(crest, spur * .7), major);
   }
-  ridge /= Math.max(total, .01);
-  rolling /= Math.max(total, .01);
-  let hills = cfg.noiseType === "billow" ? Math.abs(rolling) * 1.7 : rolling, blend = cfg.noiseType === "ridged" ? Math.max(.94, rough) : rough;
-  let alpine = Math.max(0, .38 + mix(hills * 1.2, ridge * 1.9, blend)), massif = Math.pow(alpine, Math.max(.5, cfg.reliefPower));
-  // Valleys are correlated with the mountain field; their strength grows in high-relief regions.
+  // Major belts are mountainous throughout, highest along the ranges; elsewhere only minor ranges.
+  let belt = Math.max(major * mix(.45, 1, ranges), ranges * .32 * (1 - major)), foot = plate * .3 + (1 - smooth(clamp(Math.abs(bn) / .55, 0, 1))) * .08;
+  // Heights vary along each belt on a heavy-tailed curve: few giants, many lower ranges.
+  let u = clamp(geoNoise(d, majorW * .35, 8) * .8 + .5, 0, 1), strength = mix(.25, .35 + .65 * Math.pow(u, 1.6), major);
+  // The highest massif sits on a broad high plateau, like Tibet below the Himalaya.
+  plate = Math.max(plate, 1 - smooth(clamp(pd / (Wp * 4), 0, 1)));
+  foot = Math.max(foot, plate * .3);
+  // On the massif the ridges themselves are strongest; it only adds a low pedestal.
+  belt = Math.max(belt, smooth(clamp(massif * 1.8, 0, 1)));
+  strength = Math.max(strength, 1.3 * Math.pow(massif, .6));
+  // Start the ridged layers at ~0.6 km-scale wavelengths x 7: big ridged noise forms closed
+  // loops; the large shape comes from the belts and crests instead.
+  let mountains = erodedRidges(wd, scale * .45, spacing, Math.max(3, cfg.octaves + 1));
+  let hills = cfg.noiseType === "billow" ? Math.abs(mountains) * 1.7 : mountains, blend = cfg.noiseType === "ridged" ? Math.max(.94, rough) : rough;
+  let alpine = Math.max(0, .3 + mix(hills * .9, mountains * 1.9, blend)), massifShape = Math.pow(alpine, Math.max(.5, cfg.reliefPower));
+  // Lowland rolling terrain between ranges.
+  let regional = geoNoise(d, beltW * .3, 9);
+  // Valleys are correlated with the mountain field and deepen in high relief.
   let channelW = scale * .68, channel = Math.abs(geoNoise(wd, channelW, 31)), channel2 = Math.abs(geoNoise(wd, channelW * .31, 32)), cut = (1 - smooth(clamp(channel / .28, 0, 1))) * (.65 + .35 * (1 - smooth(clamp(channel2 / .32, 0, 1))));
-  let h = land * Math.max(0, .035 + .19 * Math.max(0, regional + .2) + rangeMask * massif * (1 - .32 * cfg.valleyCarving * cut));
+  let envelope = belt * strength, mountainH = envelope * (.75 * massifShape + .18) * (1 - .14 * cfg.valleyCarving * cut);
+  let h = land * Math.max(0, .02 + .05 * Math.max(0, regional + .3) + foot * strength * (.5 + .5 * Math.max(0, hills + .2)) + mountainH + .16 * massif * massif);
   // Fine topography: independent ridges, ledges, gullies and rough rock, continuing to centimetre scales.
   // Amplitudes fall with wavelength so high frequencies do not create full-height spikes.
   let exposure = land * smooth(clamp(h / .25, 0, 1)), reliefScale = Math.min(1, cfg.maxHeight / 100), microScale = Math.min(1, R / 1e3), den = Math.max(1, cfg.maxHeight);
@@ -689,6 +816,12 @@ function groundHeight(x, z) {
   return terrain(x, z);
 }
 
+// Ground height without detail finer than "spacing" metres. Skipped detail
+// is a few metres at most, so callers re-check near misses at full detail.
+function groundHeightCoarse(x, z, spacing) {
+  return terrainDir(radial(x, z), spacing);
+}
+
 function faceDir(f, u, v) {
   switch (f) {
    case 0:
@@ -767,7 +900,7 @@ vec3 paintGrid(vec3 lit){
 
 const vs = `precision ${precision} float;attribute vec3 p;attribute vec3 n;attribute vec3 c;attribute float forestMask;varying float forestCoverage;uniform mat4 vp;uniform vec3 eye;uniform mat3 modelBasis;uniform vec3 modelOffset;uniform vec3 texturePhase;varying vec3 surfacePos;varying vec3 surfaceNormal;varying vec3 col;varying vec3 world;varying vec3 normal;varying float d;void main(){col=c;forestCoverage=forestMask;surfacePos=p+texturePhase;surfaceNormal=n;normal=modelBasis*n;world=modelBasis*p+modelOffset;d=length(world-eye);gl_Position=vp*vec4(world,1.);}`;
 
-const fs = `${gridPaintAvailable ? "#extension GL_OES_standard_derivatives : enable\n" : ""}precision ${precision} float;varying vec3 col;varying vec3 world;varying vec3 normal;varying vec3 surfacePos;varying vec3 surfaceNormal;varying float d;varying float forestCoverage;uniform vec3 eye;uniform float fogOn;uniform float fogDistance;uniform float material;uniform float textureStrength;uniform sampler2D surfaceTex;
+const fs = `${gridPaintAvailable ? "#extension GL_OES_standard_derivatives : enable\n" : ""}precision ${precision} float;varying vec3 col;varying vec3 world;varying vec3 normal;varying vec3 surfacePos;varying vec3 surfaceNormal;varying float d;varying float forestCoverage;uniform vec3 eye;uniform float fogOn;uniform float fogDistance;uniform float material;uniform float textureStrength;uniform sampler2D surfaceTex;uniform vec3 sunDir;
 ${atmosphereGLSL}
 ${gridPaintGLSL}
 // Impact bullseye, painted by distance on the rendered surface so it lies on
@@ -784,7 +917,7 @@ vec3 paintImpact(vec3 lit){
  return mix(lit,mix(vec3(1.,.2,.12),vec3(1.,.75,.55),1.-smoothstep(0.,.12,d)),clamp(a,0.,1.));
 }
 vec4 terrainTex(vec3 q,vec3 w,float scale){q/=scale;return texture2D(surfaceTex,q.zy)*w.x+texture2D(surfaceTex,q.xz)*w.y+texture2D(surfaceTex,q.xy)*w.z;}
-void main(){vec3 N=normalize(normal),sun=vec3(0.,1.,0.);vec3 albedo=col;float detail=1.;
+void main(){vec3 N=normalize(normal),sun=sunDir;vec3 albedo=col;float detail=1.;
 if(material>.5&&textureStrength>.001){vec3 w=pow(abs(normalize(surfaceNormal)),vec3(5.));w/=max(.001,w.x+w.y+w.z);
 vec4 regional=terrainTex(surfacePos,w,8192.),slopeTex=terrainTex(surfacePos,w,1024.);
 float green=clamp((col.g-col.r)*10.,0.,1.),snow=smoothstep(.60,.87,col.r),water=smoothstep(.08,.20,col.b-col.r)*(1.-green),forest=clamp(forestCoverage,0.,1.);
@@ -795,7 +928,7 @@ detail=mix(mix(rockDetail,meadowDetail,green),snowDetail,snow);
 if(forest>.003){vec4 canopy=terrainTex(surfacePos,w,256.);float canopyShade=(canopy.g-.5)*1.22;float groveShade=(regional.g-.5)*.52;detail=mix(detail,meadowDetail*.5+groveShade+canopyShade,forest);}
 if(d<4000.){vec4 nearTex=terrainTex(surfacePos,w,16.);float nearFade=1.-smoothstep(450.,4000.,d);detail+=(nearTex.r-.5)*.42*nearFade*(1.-forest*.7)*(1.-snow*.5);}
 detail=clamp(1.+detail*textureStrength*(1.-water*.95),.32,1.65);albedo*=detail;}
-float light=.34+.66*max(0.,dot(N,sun));vec3 lit=albedo*light+albedo*vec3(.035,.055,.075)*max(0.,N.y);
+float light=.24+.86*max(0.,dot(N,sun));vec3 lit=albedo*light+albedo*vec3(.035,.055,.075)*max(0.,N.y);
 ${gridPaintAvailable ? "if(gridPaintOn>.5)lit=paintGrid(lit);" : ""}
 if(impactInfo.y>.5)lit=paintImpact(lit);
 if(fogOn>.5&&d>.01){vec3 ray=normalize(world-eye);float column=atmosphereColumn(ray,d/max(1.,fogDistance));vec3 extinction=exp(-column*vec3(.095,.20,.42));lit=lit*extinction+scatterDepth(column,ray,sun)*.78;}gl_FragColor=vec4(clamp(lit,0.,1.),1.);}`;
@@ -850,8 +983,13 @@ const loc = {
   fogDistance: gl.getUniformLocation(prog, "fogDistance"),
   material: gl.getUniformLocation(prog, "material"),
   tex: gl.getUniformLocation(prog, "surfaceTex"),
-  phase: gl.getUniformLocation(prog, "texturePhase")
+  phase: gl.getUniformLocation(prog, "texturePhase"),
+  sun: gl.getUniformLocation(prog, "sunDir")
 };
+// The sun sits about 38 degrees above the player's south-east horizon and
+// travels with them, so it is always day where you fly but slopes get real
+// directional light and shade.
+const SUN_LOCAL = norm([ .5, .62, -.6 ]);
 
 const gridPaintLoc = Object.fromEntries([ "gridPaintOn", "gridFrame", "gridEyeA", "gridGeo", "gridN0", "gridN1", "gridN2", "gridN3", "gridN4" ].map(k => [ k, gl.getUniformLocation(prog, k) ]));
 let gridPaintActive = false, impactState = null;
@@ -1079,7 +1217,7 @@ function estimatePatchBytes(n) {
 
 function terrainBiome(q, N, spacing = 0) {
   let h = q.h, R = radius(), slope = clamp(dot(N, q.d), 0, 1), height = Math.max(1, cfg.maxHeight), lat = Math.abs(q.d[1]), wet = clamp(.57 + .5 * geoNoise(q.d, Math.min(R * .16, 11e3), 112) + .25 * geoNoise(q.d, Math.min(R * .055, 1350), 114), 0, 1), climate = 1 - .28 * smooth(clamp((lat - .55) / .42, 0, 1)), treeLine = Math.min(2850, height * .52) * climate * (.88 + .22 * wet), snowLine = Math.min(3900, height * .72) * climate * (1 + .16 * (.5 - wet));
-  let rock = 1 - smooth(clamp((slope - .48) / .39, 0, 1)), snow = smooth(clamp((h - snowLine) / Math.max(45, Math.min(850, height * .16)), 0, 1)) * smooth(clamp((slope - .36) / .47, 0, 1)), green = (1 - smooth(clamp((h - treeLine * .76) / Math.max(18, treeLine * .48), 0, 1))) * smooth(clamp((h - .5) / Math.max(2, Math.min(34, height * .01)), 0, 1)) * (1 - rock * .85), forest = green * smooth(clamp((wet - .23) / .52, 0, 1)) * smooth(clamp((slope - .62) / .25, 0, 1)), alpine = (1 - snow) * smooth(clamp((h - treeLine * .7) / Math.max(20, treeLine * .45), 0, 1)) * (1 - rock) * .65;
+  let rock = 1 - smooth(clamp((slope - .48) / .39, 0, 1)), snow = smooth(clamp((h - snowLine) / Math.max(45, Math.min(850, height * .16)), 0, 1)) * smooth(clamp((slope - .56) / .3, 0, 1)), green = (1 - smooth(clamp((h - treeLine * .76) / Math.max(18, treeLine * .48), 0, 1))) * smooth(clamp((h - .5) / Math.max(2, Math.min(34, height * .01)), 0, 1)) * (1 - rock * .85), forest = green * smooth(clamp((wet - .23) / .52, 0, 1)) * smooth(clamp((slope - .62) / .25, 0, 1)), alpine = (1 - snow) * smooth(clamp((h - treeLine * .7) / Math.max(20, treeLine * .45), 0, 1)) * (1 - rock) * .65;
   if (cfg.forestDetail > 0 && forest > 0) {
     const a = Math.min(R * .08, 1900), b = Math.min(R * .025, 330), grove = .5 + .48 * geoNoise(q.d, a, 164) * geoBand(a, spacing) + .3 * geoNoise(q.d, b, 165) * geoBand(b, spacing);
     forest = clamp(forest * (1 + (mix(.28, 1.55, smooth(clamp((grove - .23) / .55, 0, 1))) - 1) * cfg.forestDetail), 0, green);
@@ -1281,7 +1419,7 @@ function startTerrainWorker() {
   if (workerUnavailable || typeof Worker === "undefined" || typeof Blob === "undefined" || typeof URL === "undefined") return false;
   let url;
   try {
-    let helpers = [ clamp, mix, smooth, add, sub, mul, dot, cross, norm ], names = [ "clamp", "mix", "smooth", "add", "sub", "mul", "dot", "cross", "norm" ], fns = [ radius, hash3, fade, grad3, perlin3, geoNoise, geoBand, roundedRidgeAbs, continentalField, rawTerrain, normalizedHeight, summitCliffHeight, terrainDir, faceDir, facePoint, terrainMinSpacing, terrainMeshSteps, treePatchLimit, treePatchCount, terrainBiome, terrainColor, addPatchTrees, makePatchData ], source = "let cfg,terrainReference,summitCrowns;const mobile=" + JSON.stringify(mobile) + ";" + helpers.map((f, i) => "const " + names[i] + "=" + f.toString() + ";").join("") + fns.map(f => f.toString()).join("\n") + "\nself.onmessage=e=>{let j=e.data;cfg=j.cfg;terrainReference=j.terrainReference;summitCrowns=j.summitCrowns;let data=makePatchData(j.n);self.postMessage({key:j.n.key,generation:j.generation,data},[data.v.buffer,data.ix.buffer,data.forestMask.buffer])};";
+    let helpers = [ clamp, mix, smooth, add, sub, mul, dot, cross, norm ], names = [ "clamp", "mix", "smooth", "add", "sub", "mul", "dot", "cross", "norm" ], fns = [ radius, hash3, fade, grad3, perlin3, gradX, gradY, gradZ, perlin3d, terrainWidthScale, terrainScaleEff, peakDirection, peakMassifRadius, erodedRidges, geoNoise, geoBand, roundedRidgeAbs, continentalField, rawTerrain, normalizedHeight, summitCliffHeight, terrainDir, faceDir, facePoint, terrainMinSpacing, terrainMeshSteps, treePatchLimit, treePatchCount, terrainBiome, terrainColor, addPatchTrees, makePatchData ], source = "let cfg,terrainReference,summitCrowns;var peakCacheKey=[],peakCacheDir=null;const perlinOut=[0,0,0,0];const mobile=" + JSON.stringify(mobile) + ";" + helpers.map((f, i) => "const " + names[i] + "=" + f.toString() + ";").join("") + fns.map(f => f.toString()).join("\n") + "\nself.onmessage=e=>{let j=e.data;cfg=j.cfg;terrainReference=j.terrainReference;summitCrowns=j.summitCrowns;let data=makePatchData(j.n);self.postMessage({key:j.n.key,generation:j.generation,data},[data.v.buffer,data.ix.buffer,data.forestMask.buffer])};";
     url = URL.createObjectURL(new Blob([ source ], {
       type: "text/javascript"
     }));
@@ -1766,13 +1904,23 @@ function* findSummitSteps() {
       detail: "Surveying planet · " + (i + 1) + " / 1800 samples"
     };
   }
+  // The seeded highest massif is too broad-based to miss, but too small for
+  // a 1,800-point survey to hit; always start a candidate on it.
+  {
+    const P = peakDirection(), q = chart(mul(P, R));
+    samples.push({
+      q: [ q[0], q[2] ],
+      h: Infinity
+    });
+  }
   samples.sort((a, b) => b.h - a.h);
   let selected = [];
   for (let item of samples) {
     let d = radial(...item.q);
-    if (selected.every(c => R * Math.hypot(...sub(d, c.d)) > Math.min(R * .08, cfg.terrainScale * 4))) {
+    if (selected.every(c => R * Math.hypot(...sub(d, c.d)) > Math.min(R * .08, terrainScaleEff() * 4))) {
       selected.push({
         ...item,
+        h: Number.isFinite(item.h) ? item.h : evaluate(item.q),
         d: d
       });
       if (selected.length === 12) break;
@@ -1780,7 +1928,7 @@ function* findSummitSteps() {
   }
   let refined = 0;
   for (let seed of selected) {
-    let q = seed.q, h = seed.h, stride = Math.min(R * .12, cfg.terrainScale * 3);
+    let q = seed.q, h = seed.h, stride = Math.min(R * .12, terrainScaleEff() * 3);
     for (let j = 0; j < 29; j++) {
       let next = q;
       for (let i = 0; i < 12; i++) {
@@ -1855,7 +2003,7 @@ function findLaunch() {
     x: player.x,
     z: player.z,
     yaw: 0
-  }, R = radius(), range = Math.min(Math.max(50, cfg.terrainScale * .45), R * .9);
+  }, R = radius(), range = Math.min(Math.max(50, terrainScaleEff() * .45), R * .9);
   for (let k = 0; k < 12; k++) {
     let yaw = k * TAU / 12, dx = Math.sin(yaw), dz = Math.cos(yaw);
     for (let d = 0; d <= range; d += Math.max(1, range / 42)) {
@@ -3099,9 +3247,12 @@ function airMotion(p, dt, turn, dive, powered, braking, holdPosture = false) {
   let oldSpeed = Math.hypot(...p.vel), alt = p.y, B = basis(p.x, p.z), pos = world([ p.x, alt, p.z ]), d = advanceAirForces(p, dt, turn, dive, powered, braking, holdPosture), wv = global(d.v, B), body = frameToWorld(bodyFrame(p), B), move = gravityDrift(wv, pos, alt, dt), len = Math.hypot(...move), u = 1, hit = null, checks = 0;
   if (!Number.isFinite(len)) return null;
   if (alt - len <= cfg.maxHeight + 1.1) {
-    let ground = groundHeight(p.x, p.z), stride = Math.max(1, Math.min(20, (alt - ground) * .1)), n = Math.max(1, Math.min(256, Math.ceil(len / stride))), threshold = p.takeoff ? 1 : 1.1;
+    // Far above the ground, sample coarser terrain at wider spacing; anything
+    // within 30 m of the coarse surface is re-checked at full detail.
+    let ground = groundHeight(p.x, p.z), clearance = alt - ground, stride = Math.max(1, Math.min(120, clearance * .08)), n = Math.max(1, Math.min(256, Math.ceil(len / stride))), threshold = p.takeoff ? 1 : 1.1, coarse = clearance > 300 ? Math.min(60, clearance * .03) : 0;
     function collision(fraction) {
-      let q = chart(add(pos, mul(move, fraction))), g = groundHeight(q[0], q[2]);
+      let q = chart(add(pos, mul(move, fraction))), g = coarse ? groundHeightCoarse(q[0], q[2], coarse) : groundHeight(q[0], q[2]);
+      if (coarse && q[1] <= g + threshold + 30) g = groundHeight(q[0], q[2]);
       checks++;
       return q[1] <= g + threshold && !(p.takeoff && dot(wv, radial(q[0], q[2])) > 0 && q[1] >= g + .98) ? {
         q: q,
@@ -6646,6 +6797,7 @@ function render(dt = 0) {
   gl.uniform1f(loc.textureStrength, cfg.landscapeTextureStrength);
   bindGridPaint(active ? p : null, we, B, nest);
   bindImpactPaint(we, B);
+  gl.uniform3fv(loc.sun, SUN_LOCAL);
   drawPlanet(we, M, B, rot, projection, far);
   setGridPaint(false);
   gl.uniform4f(impactLoc.info, 0, 0, 0, 0);
@@ -6749,7 +6901,7 @@ function frame(t) {
 }
 
 function updateWorldKey() {
-  return [ cfg.maxHeight, cfg.seed, cfg.planetRadius, cfg.terrainSampleMin, cfg.noiseType, cfg.terrainScale, cfg.octaves, cfg.persistence, cfg.lacunarity, cfg.landBias, cfg.reliefPower, cfg.terrainDetail, cfg.coastDetail, cfg.coastOctaves, cfg.coastPersistence, cfg.coastLacunarity, cfg.rockRelief, cfg.summitWidth, cfg.summitCrownRadius, cfg.summitCliffs, cfg.mountainRuggedness, cfg.valleyCarving, cfg.terrainWarp ].join(",");
+  return [ cfg.maxHeight, cfg.seed, cfg.planetRadius, cfg.terrainSampleMin, cfg.noiseType, cfg.terrainScale, cfg.octaves, cfg.persistence, cfg.lacunarity, cfg.landBias, cfg.reliefPower, cfg.terrainDetail, cfg.coastDetail, cfg.coastOctaves, cfg.coastPersistence, cfg.coastLacunarity, cfg.rockRelief, cfg.summitWidth, cfg.summitCrownRadius, cfg.summitCliffs, cfg.mountainRuggedness, cfg.valleyCarving, cfg.terrainWarp, cfg.erosion, cfg.terrainAutoWidth, "terrain-v2" ].join(",");
 }
 
 function openSettings() {
@@ -7403,6 +7555,9 @@ function buildSettings() {
   range(geo, "Mountain ruggedness", 0, 1, .05, () => cfg.mountainRuggedness, v => cfg.mountainRuggedness = v, v => Math.round(v * 100) + "%");
   range(geo, "Valley carving", 0, 1, .05, () => cfg.valleyCarving, v => cfg.valleyCarving = v, v => Math.round(v * 100) + "%");
   range(geo, "Domain warp", 0, 1.5, .05, () => cfg.terrainWarp, v => cfg.terrainWarp = v, v => Math.round(v * 100) + "%");
+  range(geo, "Erosion", 0, 3, .05, () => cfg.erosion, v => cfg.erosion = v, v => Math.round(v * 100) + "%");
+  check(geo, "Scale mountain width with height ceiling", () => cfg.terrainAutoWidth, v => cfg.terrainAutoWidth = v);
+  small(geo, "Mountains form long ranges along curving belts. Range heights follow a heavy-tailed curve: one seeded giant massif is always the highest point on the planet, with few ranges near it and many lower ones. Erosion smooths valley floors and concentrates detail on ridges. With width scaling on, a taller height ceiling makes proportionally broader mountains (feature scale is for an 8,849 m ceiling).");
   small(geo, "Layered spherical Perlin heightfield with warped ridges, mountain belts, carved valleys and fine rock relief. A multi-candidate search selects a natural high point near the configured elevation ceiling; selected high points have asymmetric rocky launch ledges with snow on gentler high-altitude surfaces.");
   let global = field("Grid");
   global.className = "grid-global";
@@ -8429,14 +8584,16 @@ function essentialTerrainKeys(nearGround){
   return keys;
 }
 async function waitTerrain(title,start,end,nearGround){
-  const began=performance.now();let best=0;await nextPaint();
+  // Give up only when progress stalls, not after a fixed total time, so slow devices still load.
+  let lastProgress=performance.now(),lastReady=-1;let best=0;await nextPaint();
   for(;;){
     const critical=essentialTerrainKeys(nearGround);let ready=0;for(const k of critical)if(chunks.has(k))ready++;
+    if(ready!==lastReady){lastReady=ready;lastProgress=performance.now();}
     const total=critical.size,remaining=Math.max(0,terrainWanted.size-Array.from(terrainWanted).filter(k=>chunks.has(k)).length);
     const f=total?ready/total:0;best=Math.max(best,f);
     loadingProgress(title,"Essential terrain",ready+" / "+total+" essential patches · "+remaining+" patches queued for streaming",start+(end-start)*best);
     if(roots.length===6&&total&&ready===total)return;
-    if(performance.now()-began>60000)throw Error("Essential terrain did not become ready. Retry launch or reduce terrain quality.");
+    if(performance.now()-lastProgress>30000)throw Error("Essential terrain did not become ready. Retry launch or reduce terrain quality.");
     await nextPaint();
   }
 }
