@@ -6060,7 +6060,7 @@ const ribbonDerivatives = !!gl.getExtension("OES_standard_derivatives");
 
 // Behind you each glass shard is its own triangle: in the last third of its
 // life it drifts away from the path and falls under gravity.
-const ribbonVS = "precision " + precision + " float;attribute vec3 center;attribute vec3 side;attribute float across;attribute float dist;attribute float station;attribute float age;attribute float face;attribute vec3 bary;attribute vec2 shard;uniform mat4 rot;uniform mat4 proj;uniform vec2 viewport;uniform vec3 tileRel;uniform float minPx;uniform float kind;uniform float maxAge;uniform vec3 down;varying float vAcross;varying float vDist;varying float vStation;varying float vAge;varying float vFace;varying float vEye;varying vec3 vBary;void main(){vec3 c=center+tileRel;vec4 vc=rot*vec4(c,1.),ve=rot*vec4(c+side,1.);float k=1.;if(vc.z<-.1&&ve.z<-.1){vec4 pc=proj*vc,pe=proj*ve;float px=length((pe.xy/pe.w-pc.xy/pc.w)*viewport*.5);if(px>1e-4&&px<minPx)k=minPx/px;}vec3 pos=c+side*across*k;if(kind>.5){float sep=max(0.,age-maxAge*.6667);vec3 outward=normalize(side)*(shard.x<0.?-1.:1.);pos+=outward*(.4+shard.y)*sep*1.2-down*(shard.y-.5)*sep*.8+down*2.45*sep*sep;}vec4 v=rot*vec4(pos,1.);vAcross=across;vDist=dist;vStation=station;vAge=age;vFace=face;vBary=bary;vEye=-v.z;gl_Position=proj*v;}";
+const ribbonVS = "precision " + precision + " float;attribute vec3 center;attribute vec3 side;attribute float across;attribute float dist;attribute float station;attribute float age;attribute float face;attribute vec3 bary;attribute vec2 shard;attribute vec3 shardPos;uniform mat4 rot;uniform mat4 proj;uniform vec2 viewport;uniform vec3 tileRel;uniform float minPx;uniform float kind;uniform float maxAge;uniform vec3 down;varying float vAcross;varying float vDist;varying float vStation;varying float vAge;varying float vFace;varying float vEye;varying vec3 vBary;void main(){vec3 c=center+tileRel;vec4 vc=rot*vec4(c,1.),ve=rot*vec4(c+side,1.);float k=1.;if(vc.z<-.1&&ve.z<-.1){vec4 pc=proj*vc,pe=proj*ve;float px=length((pe.xy/pe.w-pc.xy/pc.w)*viewport*.5);if(px>1e-4&&px<minPx)k=minPx/px;}vec3 pos=c+side*across*k;if(kind>.5){float u=age/max(maxAge,.001),gap=smoothstep(.04,.25,u)*.38;vec3 sc=shardPos+tileRel;pos=mix(pos,sc,gap);float sep=max(0.,age-maxAge*.2);vec3 outward=normalize(side)*(shard.x<0.?-1.:1.);pos+=outward*(1.+2.5*shard.y)*sep-down*(shard.y-.5)*sep*1.5+down*4.9*sep*sep;}vec4 v=rot*vec4(pos,1.);vAcross=across;vDist=dist;vStation=station;vAge=age;vFace=face;vBary=bary;vEye=-v.z;gl_Position=proj*v;}";
 
 // Slabs: each slab of the finest readable size is centred on its mark (1 m,
 // 2 m, 3 m ...), darker toward its seams and brightest at the mark, with a
@@ -6102,16 +6102,16 @@ void main(){
   #else
   float crackLine=1.-smoothstep(.02,.05,edgeB);
   #endif
-  float crack=crackLine*smoothstep(.33,.5,u);
+  float crack=crackLine*smoothstep(.01,.08,u);
   col=mix(col,vec3(dot(col,vec3(.333))),.35*u);
   col=mix(col,vec3(1.),crack*.75);
-  alpha=opacity*(glass+crack*.55)*(1.-smoothstep(.67,1.,u))*smoothstep(.6,3.,vDist)*smoothstep(4.,16.,vEye);
+  alpha=opacity*(glass+crack*.7)*(1.-smoothstep(.5,1.,u))*smoothstep(.6,3.,vDist)*smoothstep(4.,16.,vEye);
  }
  if(alpha<.003)discard;
  gl_FragColor=vec4(col,clamp(alpha,0.,1.));
 }`;
 
-const rp = locations(makeProgram(ribbonVS, ribbonFS), [ "center", "side", "across", "dist", "station", "age", "face", "bary", "shard" ], [ "rot", "proj", "viewport", "tileRel", "minPx", "down", "palette[0]", "rankVis[0]", "rankStep[0]", "rankOff[0]", "rankIdx[0]", "kind", "time", "opacity", "hitDist", "endDist", "maxAge", "halfWidth" ]);
+const rp = locations(makeProgram(ribbonVS, ribbonFS), [ "center", "side", "across", "dist", "station", "age", "face", "bary", "shard", "shardPos" ], [ "rot", "proj", "viewport", "tileRel", "minPx", "down", "palette[0]", "rankVis[0]", "rankStep[0]", "rankOff[0]", "rankIdx[0]", "kind", "time", "opacity", "hitDist", "endDist", "maxAge", "halfWidth" ]);
 
 const ribbonBuffer = gl.createBuffer();
 
@@ -6168,7 +6168,7 @@ function ribbonSlab(samples, origin, stationBase, half, drop, thick) {
     const c = sub(q.p, origin);
     return { side: mul(r, half), top: sub(c, mul(up, drop)), bottom: sub(c, mul(up, drop + thick)) };
   });
-  const v = (C, S, across, q, face) => out.push(...C, ...S, across, q.d, q.s - stationBase, q.age || 0, face, 1, 1, 1, 0, 0);
+  const v = (C, S, across, q, face) => out.push(...C, ...S, across, q.d, q.s - stationBase, q.age || 0, face, 1, 1, 1, 0, 0, 0, 0, 0);
   for (let i = 0; i < n - 1; i++) {
     const A = frames[i], B = frames[i + 1], qa = samples[i], qb = samples[i + 1];
     v(A.top, A.side, -1, qa, 0); v(A.top, A.side, 1, qa, 0); v(B.top, B.side, -1, qb, 0);
@@ -6211,7 +6211,8 @@ function trailShards(samples, origin, stationBase, half, drop) {
       const tris = shardHash(A.key + 3.1, k) > .5 ? [ [ a, b, d ], [ a, d, c ] ] : [ [ a, b, c ], [ b, d, c ] ];
       tris.forEach((tri, m) => {
         const seed = shardHash(A.key + m * .37, k + 11), mid = (tri[0][1] + tri[1][1] + tri[2][1]) / 3;
-        tri.forEach(([ row, across ], j) => out.push(...row.top, ...row.side, across, row.q.d, row.q.s - stationBase, row.q.age || 0, 0, ...bary[j], mid, seed));
+        const centroid = mul(tri.reduce((acc, [ row, across ]) => add(acc, add(row.top, mul(row.side, across))), [ 0, 0, 0 ]), 1 / 3);
+        tri.forEach(([ row, across ], j) => out.push(...row.top, ...row.side, across, row.q.d, row.q.s - stationBase, row.q.age || 0, 0, ...bary[j], mid, seed, ...centroid));
       });
     }
   }
@@ -6228,8 +6229,8 @@ function drawRibbon(data, kind, opacity, minPx, extra) {
   gl.uniform1f(rp.u.maxAge, extra.maxAge || 1);
   gl.bindBuffer(gl.ARRAY_BUFFER, ribbonBuffer);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.DYNAMIC_DRAW);
-  bindAttrs(rp, [ [ "center", 3, 0 ], [ "side", 3, 12 ], [ "across", 1, 24 ], [ "dist", 1, 28 ], [ "station", 1, 32 ], [ "age", 1, 36 ], [ "face", 1, 40 ], [ "bary", 3, 44 ], [ "shard", 2, 56 ] ], 64);
-  gl.drawArrays(gl.TRIANGLES, 0, data.length / 16);
+  bindAttrs(rp, [ [ "center", 3, 0 ], [ "side", 3, 12 ], [ "across", 1, 24 ], [ "dist", 1, 28 ], [ "station", 1, 32 ], [ "age", 1, 36 ], [ "face", 1, 40 ], [ "bary", 3, 44 ], [ "shard", 2, 56 ], [ "shardPos", 3, 64 ] ], 76);
+  gl.drawArrays(gl.TRIANGLES, 0, data.length / 19);
   unbindAttrs(rp);
 }
 
@@ -6285,8 +6286,10 @@ function drawPrediction(p, eye, rot, proj, w, h) {
   gl.uniform3fv(rp.u.down, mul(norm(origin), -1));
   gl.uniform1f(rp.u.time, (performance.now() / 1e3) % 1e4);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-  drawRibbon(behind, 1, cfg.trailOpacity, 3 * dpr, { maxAge: cfg.trailSeconds });
-  drawRibbon(ahead, 0, cfg.predictionOpacity, 6 * dpr, { hitDist: hitDist, endDist: endDist });
+  // Real width at every distance (your wingspan), so the narrowing glass reads
+  // as perspective; only a 1.5 px floor keeps far glass from flickering out.
+  drawRibbon(behind, 1, cfg.trailOpacity, 1.5 * dpr, { maxAge: cfg.trailSeconds });
+  drawRibbon(ahead, 0, cfg.predictionOpacity, 1.5 * dpr, { hitDist: hitDist, endDist: endDist });
   gl.depthMask(true);
   gl.disable(gl.BLEND);
   gl.useProgram(prog);
