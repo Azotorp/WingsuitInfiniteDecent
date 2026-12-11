@@ -1,7 +1,7 @@
 // Main game entry point: WebGL, spherical terrain streaming, flight, UI and input.
 import {
   defaults
-} from "./config.js?v=0.19.0-flight2";
+} from "./config.js?v=0.19.1-impact1";
 
 import {
   clamp,
@@ -5599,7 +5599,7 @@ function drawPrediction(p, eye, rot, proj, w, h) {
   const here = Math.max(0, (p.distance || 0) - (stationZero ?? (p.distance || 0))), stationBase = Math.floor(here / 1e4) * 1e4;
   let behind = [], ahead = [], hitDist = 0, endDist = 0;
   if (!cfg.prediction || !prediction.hit) impactState = null;
-  if (impactTag) impactTag.hidden = true;
+  hideImpactTags();
   if (cfg.trail && trail.length > 1) {
     const now = p.flightTime || 0, samples = [ { p: origin, r: wingRight(p), d: 0, s: here, age: 0 } ];
     let d = Math.hypot(...sub(origin, trail.at(-1).p));
@@ -5623,7 +5623,7 @@ function drawPrediction(p, eye, rot, proj, w, h) {
       endDist = d;
       if (prediction.hit) hitDist = d;
       // Time to impact from the forecast itself (as the HUD shows), not distance / current speed.
-      impactState = prediction.hit ? { pos: points.at(-1), dist: d, tti: Math.max(0, prediction.seconds - progress.time) } : null;
+      impactState = prediction.hit ? { pos: points.at(-1), dist: d, tti: Math.max(0, prediction.seconds - progress.time), ground: prediction.hitAltitude, speed: prediction.speeds.at(-1) } : null;
       ahead = ribbonSlab(thinSamples(samples, 1200), origin, stationBase, half, drop, thick);
     }
   }
@@ -5655,39 +5655,69 @@ function drawPrediction(p, eye, rot, proj, w, h) {
   // as perspective; only a 1.5 px floor keeps far glass from flickering out.
   drawRibbon(behind, 1, cfg.trailOpacity, 1.5 * dpr, { maxAge: cfg.trailSeconds });
   drawRibbon(ahead, 0, cfg.predictionOpacity, 1.5 * dpr, { hitDist: hitDist, endDist: endDist });
-  drawImpactBeam(eye, rot, proj, w, h);
+  drawImpactBeam(p, origin, eye, rot, proj, w, h);
   gl.depthMask(true);
   gl.disable(gl.BLEND);
   gl.useProgram(prog);
 }
 
-// A thin red beam straight up from the impact point (visible over ridges) and
-// an on-screen tag at its top counting down the seconds and distance.
+// A thin red beam rises from the impact point to exactly your current altitude, so its
+// length is the height you have above the impact. A tick at its top marks your altitude,
+// and an info card shows time, path distance, height and speed. The card sits on a 45°
+// leader beside the impact point when that is on screen, and docks beside the pilot with
+// an arrow toward the impact when it is not (looking up, climbing away, behind you).
 const impactBeamBuffer = gl.createBuffer();
-let impactTag = null;
+let impactTag = null, impactAltTag = null;
 
-function drawImpactBeam(eye, rot, proj, w, h) {
-  if (!impactTag) {
-    impactTag = document.createElement("div");
-    impactTag.className = "impactTag";
-    impactTag.setAttribute("aria-hidden", "true");
-    $("hud").appendChild(impactTag);
-  }
-  impactTag.hidden = !impactState;
-  if (!impactState) return;
-  const up = norm(impactState.pos), height = clamp(impactState.dist * .35, 60, 3e4), top = add(impactState.pos, mul(up, height));
+function hideImpactTags() {
+  if (impactTag) impactTag.hidden = true;
+  if (impactAltTag) impactAltTag.hidden = true;
+}
+
+function impactTags() {
+  if (impactTag) return;
+  impactTag = document.createElement("div");
+  impactTag.className = "impactTag";
+  impactTag.setAttribute("aria-hidden", "true");
+  impactTag.innerHTML = '<i class="impactArrow"></i><div class="impactCard"><b class="impactTime"></b><span class="impactRow"><em>path</em><span class="impactPath"></span></span><span class="impactRow"><em>height</em><span class="impactHeight"></span></span><span class="impactRow"><em>speed</em><span class="impactSpeed"></span></span></div>';
+  impactAltTag = document.createElement("div");
+  impactAltTag.className = "impactAltTag";
+  impactAltTag.setAttribute("aria-hidden", "true");
+  impactAltTag.innerHTML = '<i></i><span></span>';
+  $("hud").append(impactTag, impactAltTag);
+}
+
+// World point to CSS pixels; null when behind the camera.
+function screenPoint(q, eye, rot, proj) {
+  const r = sub(q, eye), v = [ 0, 0, 0, 0 ], c = [ 0, 0, 0, 0 ];
+  for (let i = 0; i < 4; i++) v[i] = rot[i] * r[0] + rot[4 + i] * r[1] + rot[8 + i] * r[2] + rot[12 + i];
+  for (let i = 0; i < 4; i++) c[i] = proj[i] * v[0] + proj[4 + i] * v[1] + proj[8 + i] * v[2] + proj[12 + i] * v[3];
+  if (c[3] <= 1e-6) return null;
+  return [ (c[0] / c[3] * .5 + .5) * canvas.clientWidth, (.5 - c[1] / c[3] * .5) * canvas.clientHeight ];
+}
+
+function heightText(m) {
+  return lengthText(Math.abs(m)) + (m >= 0 ? " above" : " below");
+}
+
+function drawImpactBeam(p, origin, eye, rot, proj, w, h) {
+  impactTags();
+  if (!impactState) return hideImpactTags();
+  const pos = impactState.pos, up = norm(pos), above = p.y - (Math.hypot(...pos) - radius());
+  // Beam top is level with you; impacts above you keep a short stub so the target stays marked.
+  const height = Math.max(above, 30), top = add(pos, mul(up, height));
   const t = performance.now() / 1e3, pulse = .65 + .35 * Math.sin(t * (5 + 25 / (impactState.tti + .6)));
-  const dpr = w / Math.max(1, canvas.clientWidth), rel = [ 0, 0, 0 ], tip = sub(top, impactState.pos);
+  const dpr = w / Math.max(1, canvas.clientWidth), rel = [ 0, 0, 0 ], tip = sub(top, pos);
   const data = gridInstancing ? [ ...rel, ...tip, 0, 0, 1 ] : corners.flatMap(k => [ ...rel, ...tip, ...k, 0, 0, 1 ]);
   gl.useProgram(np.pr);
   if (logDepth) gl.uniform1f(np.u.logFar, depthFactor);
   gl.uniformMatrix4fv(np.u.rot, false, rot);
   gl.uniformMatrix4fv(np.u.proj, false, proj);
   gl.uniform2f(np.u.viewport, w, h);
-  gl.uniform1f(np.u.thickness, height * .006);
+  gl.uniform1f(np.u.thickness, Math.min(height, 5e3) * .006);
   gl.uniform1f(np.u.minPixel, 3 * dpr);
   gl.uniform1f(np.u.maxPixel, 7 * dpr);
-  gl.uniform3fv(np.u.tileRel, sub(impactState.pos, eye));
+  gl.uniform3fv(np.u.tileRel, sub(pos, eye));
   gl.uniform1f(np.u.base, .8 * pulse);
   gl.uniform1f(np.u.keep, 1);
   gl.uniform1f(np.u.mid, 1);
@@ -5709,17 +5739,58 @@ function drawImpactBeam(eye, rot, proj, w, h) {
   }
   unbindAttrs(np);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-  // Place the tag at the beam's top in screen space.
-  const r = sub(top, eye), v = [ 0, 0, 0, 0 ], c = [ 0, 0, 0, 0 ];
-  for (let i = 0; i < 4; i++) v[i] = rot[i] * r[0] + rot[4 + i] * r[1] + rot[8 + i] * r[2] + rot[12 + i];
-  for (let i = 0; i < 4; i++) c[i] = proj[i] * v[0] + proj[4 + i] * v[1] + proj[8 + i] * v[2] + proj[12 + i] * v[3];
-  if (c[3] <= 0) {
-    impactTag.hidden = true;
-    return;
+  placeImpactTags(p, origin, top, above, eye, rot, proj);
+}
+
+function placeImpactTags(p, origin, top, above, eye, rot, proj) {
+  const W = canvas.clientWidth, H = canvas.clientHeight, margin = 14;
+  const target = screenPoint(impactState.pos, eye, rot, proj), topPt = screenPoint(top, eye, rot, proj), pilot = screenPoint(origin, eye, rot, proj) || [ W / 2, H * .55 ];
+  // Keep clear of the bottom stats bar.
+  const bottom = Math.min(72, H * .14), onScreen = q => q && q[0] > margin && q[0] < W - margin && q[1] > margin && q[1] < H - bottom;
+  // Altitude tick at the top of the beam.
+  impactAltTag.hidden = !(onScreen(topPt) && above > 30);
+  if (!impactAltTag.hidden) {
+    impactAltTag.style.transform = "translate(" + Math.round(topPt[0]) + "px," + Math.round(topPt[1]) + "px)";
+    impactAltTag.lastChild.textContent = "your altitude · " + lengthText(above) + " above impact";
   }
-  const x = (c[0] / c[3] * .5 + .5) * canvas.clientWidth, y = (.5 - c[1] / c[3] * .5) * canvas.clientHeight;
+  impactTag.hidden = false;
+  impactTag.querySelector(".impactTime").textContent = "IMPACT " + impactState.tti.toFixed(1) + " s";
+  impactTag.querySelector(".impactPath").textContent = lengthText(impactState.dist);
+  impactTag.querySelector(".impactHeight").textContent = heightText(above);
+  impactTag.querySelector(".impactSpeed").textContent = fmt(impactState.speed * 3.6) + " km/h";
+  const cw = impactTag.offsetWidth || 150, ch = impactTag.offsetHeight || 70, lead = 26;
+  let x, y, cls;
+  if (onScreen(target)) {
+    // 45° leader from the target: up-right by default, flipping left / below near screen edges.
+    const left = target[0] + lead + cw > W - margin, below = target[1] - lead - ch < margin;
+    x = left ? target[0] - lead - cw : target[0] + lead;
+    y = below ? target[1] + lead : target[1] - lead - ch;
+    cls = "impactTag anchored " + (left ? "left" : "right") + (below ? " below" : " above");
+    impactTag.style.setProperty("--arrow", "0deg");
+  } else {
+    // Dock beside the pilot and point toward where the impact is.
+    let dx = 0, dy = 1;
+    if (target) {
+      dx = target[0] - pilot[0];
+      dy = target[1] - pilot[1];
+    } else {
+      const behind = screenPoint(add(eye, sub(eye, impactState.pos)), eye, rot, proj);
+      if (behind) {
+        dx = pilot[0] - behind[0];
+        dy = pilot[1] - behind[1];
+      }
+    }
+    // Directly above the pilot, inside the gap between the pitch-ladder halves, clear of side controls.
+    x = pilot[0] - cw / 2;
+    y = Math.max(76, pilot[1] - 52 - ch);
+    cls = "impactTag docked";
+    impactTag.style.setProperty("--arrow", Math.atan2(dy, dx) * 180 / Math.PI + "deg");
+  }
+  x = clamp(x, margin, Math.max(margin, W - margin - cw));
+  y = clamp(y, margin, Math.max(margin, H - bottom - ch));
+  if (impactTag.className !== cls) impactTag.className = cls;
+  impactTag.classList.toggle("urgent", impactState.tti < 5);
   impactTag.style.transform = "translate(" + Math.round(x) + "px," + Math.round(y) + "px)";
-  impactTag.textContent = "IMPACT " + impactState.tti.toFixed(1) + " s · " + lengthText(impactState.dist);
 }
 
 const instrumentCanvas = $("instruments"), instrumentCtx = instrumentCanvas.getContext("2d");
@@ -5880,8 +5951,7 @@ function drawInstruments(p) {
   txt("V/S " + (p.vel[1] >= 0 ? "+" : "") + p.vel[1].toFixed(1) + " m/s  ·  BANK " + Math.round(p.bank * 180 / Math.PI) + "°", cx, H * (mobile ? .73 : .8), "center", muted);
   if (cfg.prediction && prediction.points.length > 1) {
     let hit = prediction.hit, segments = prediction.tapeSegments || tapeSegments(prediction.points, prediction.times), progress = predictionProgress(segments, p, world([ p.x, p.y, p.z ])), remaining = Math.max(0, prediction.seconds - progress.time), remainingDistance = Math.max(0, (segments.at(-1)?.end || 0) - progress.station);
-    txt((prediction.posture ? "POSE · " : "") + (hit ? "IMPACT " + remaining.toFixed(1) + " s  ·  " + formatDistance(remainingDistance) : (prediction.complete ? "NO HIT " : "LIMITED ") + remaining.toFixed(1) + " s  ·  " + formatDistance(remainingDistance)), cx, H * (mobile ? .77 : .84), "center", hit ? "#ff3333" : prediction.complete ? "#83ffe7" : "#ffdf83");
-    if (hit) txt("Impact " + formatDistance(prediction.hitAltitude) + "  ·  " + fmt(prediction.speeds.at(-1) * 3.6) + " km/h", cx, H * (mobile ? .81 : .87), "center", "#eeeeee");
+    if (!hit) txt((prediction.complete ? "NO HIT " : "LIMITED ") + remaining.toFixed(1) + " s  ·  " + formatDistance(remainingDistance) + " path", cx, H * (mobile ? .77 : .84), "center", prediction.complete ? "#83ffe7" : "#ffdf83");
   }
   c.shadowBlur = 0;
   c.shadowOffsetX = c.shadowOffsetY = 0;
@@ -6905,6 +6975,10 @@ function buildSettings() {
     cfg.predictionSeconds = v;
     pathStamp = -Infinity;
   }, v => v.toFixed(1) + " s");
+  select(hud, "Forecast assumes", [ [ "posture", "Stick released · where you land if you let go" ], [ "held", "Current stick held · shows what your input does" ] ], () => cfg.predictionMode, v => {
+    cfg.predictionMode = v;
+    pathStamp = -Infinity;
+  });
   range(hud, "Prediction opacity", 0, 1, .01, () => cfg.predictionOpacity, v => cfg.predictionOpacity = v, v => Math.round(v * 100) + "%");
   check(hud, "Shattering glass behind you", () => cfg.trail, v => cfg.trail = v);
   range(hud, "Glass behind (seconds)", .5, 180, .1, () => cfg.trailSeconds, v => cfg.trailSeconds = v, v => v.toFixed(1) + " s");
