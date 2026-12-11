@@ -58,14 +58,11 @@ const numberLimits = {
   treeDistanceScale: [ 1, 5 ],
   forestDetail: [ 0, 2 ],
   startAltitudeKm: [ .001, 1e6 ],
-  gridModelVersion: [ 1, 2 ],
+  gridModelVersion: [ 1, 3 ],
   gridMinOpacity: [ 0, 1 ],
   gridMaxOpacity: [ 0, 1 ],
   gridFadeSpeed: [ 1, 30 ],
   gridVisibleScales: [ 1, 4 ],
-  gridCellPixels: [ 1, 16 ],
-  gridCellOpacity: [ 0, 1 ],
-  gridPaintPixels: [ .5, 8 ],
   targetFps: [ 30, 240 ],
   renderScale: [ .4, 1 ],
   flightModelVersion: [ 1, 1 ],
@@ -246,6 +243,8 @@ function normalizeSettings(saved, strict = false) {
           invalid(id);
           return x;
         }
+        if (k === "gridRankRadius") return Math.round(clamp(q, 0, 9));
+        if (k === "gridRankWidth") return clamp(q, .5, 12);
         let limits = k === "ranges" || k === "gridRangeMin" ? [ 1, 100 ] : k === "widths" ? [ 625e-6, 1 ] : k === "pixels" ? [ .5, 4 ] : k === "maxPixels" ? [ 0, 64 ] : k.startsWith("gridTime") ? [ 0, GRID_TIME_MAX*2 ] : k === "gridGroundNear" ? [ 0, 100 ] : k === "gridGroundFar" ? [ .1, 100 ] : k.startsWith("gridOptical") ? [ 1, 2048 ] : [ 0, 1 ];
         return k === "ranges" || k === "gridRangeMin" ? Math.round(clamp(q, ...limits)) : clamp(q, ...limits);
       });
@@ -277,8 +276,9 @@ function normalizeSettings(saved, strict = false) {
   }
   // Version 2 introduces the smart grid. Existing per-scale tuning is kept for
   // Advanced mode, but every saved profile switches to Smart once.
-  if (saved.gridModelVersion !== 2) result.gridMode = "smart";
-  result.gridModelVersion = 2;
+  if (saved.gridModelVersion !== 2 && saved.gridModelVersion !== 3) result.gridMode = "smart";
+  // Version 3 replaces the lattice with nested cube rings; per-rank settings start at defaults.
+  result.gridModelVersion = 3;
   if (result.gridMinOpacity > result.gridMaxOpacity) result.gridMinOpacity = result.gridMaxOpacity;
   for (let i = 0; i < 8; i++) validateGridSettings(result, i);
   if (saved.pilotRigRevision !== 1) result.pilotAnimation = true;
@@ -723,27 +723,35 @@ const precision = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT)
 // are measured relative to a nearby sea-level anchor (computed in double
 // precision on the CPU), so lines stay sharp at planetary distances and follow
 // the rendered surface exactly, with terrain occlusion for free.
-const gridPaintAvailable = precision === "highp" && !!gl.getExtension("OES_standard_derivatives") && gl.getParameter(gl.MAX_FRAGMENT_UNIFORM_VECTORS) >= 64;
+const gridPaintAvailable = precision === "highp" && !!gl.getExtension("OES_standard_derivatives") && gl.getParameter(gl.MAX_FRAGMENT_UNIFORM_VECTORS) >= 96;
 
-const gridPaintGLSL = gridPaintAvailable ? `uniform float gridPaintOn;uniform mat3 gridFrame;uniform vec3 gridEyeA;uniform vec3 gridGeo;uniform vec2 gridPx;uniform vec4 gridA[8];uniform vec4 gridB[8];uniform vec4 gridC[8];
+// Nested cube grid, ground part. For every rank the terrain fragment finds the
+// grid cell it sits in (including which altitude layer), and paints the cell
+// borders that belong to the visible block with that cell's ring opacity, so
+// whatever part of the cube block lies underground shows on the surface.
+const gridPaintGLSL = gridPaintAvailable ? `uniform float gridPaintOn;uniform mat3 gridFrame;uniform vec3 gridEyeA;uniform vec3 gridGeo;uniform vec4 gridN0[8];uniform vec4 gridN1[8];uniform vec4 gridN2[8];uniform vec4 gridN3[8];uniform vec4 gridN4[8];
 float gridBand(float d,float fw,float px){return 1.-smoothstep(px*.5-.5,px*.5+.5,d/max(fw,1e-7));}
+float nestRing(float x,float y,float z,vec4 c,vec4 b,vec4 yb){
+ if(x<b.x||x>b.y||z<b.z||z>b.w||y<yb.x||y>yb.y)return 99.;
+ return max(max(abs(x-c.x),abs(z-c.y)),abs(y-c.z));
+}
+float nestAlpha(float ring,float base,float keep){return ring>50.?0.:ring<.5?base:base*pow(max(keep,1e-4),ring);}
 vec3 paintGrid(vec3 lit){
  vec3 w=gridFrame*world+gridEyeA;
  float R=gridGeo.x,sa=gridGeo.y,ca=gridGeo.z,up=R+w.y;
  float Z=up*ca-w.z*sa,Y=up*sa+w.z*ca,h=sqrt(w.x*w.x+Z*Z);
  vec2 chart=vec2(atan(w.x,Z),atan(w.z-sa*w.x*w.x/max(1e-3,h+Z),h*ca+Y*sa))*R;
+ float hgt=max(0.,(w.x*w.x+w.z*w.z+w.y*(2.*R+w.y))/(sqrt(w.x*w.x+w.z*w.z+up*up)+R));
  for(int i=0;i<8;i++){
-  vec4 a=gridA[i],b=gridB[i],c=gridC[i];
-  if(a.w<=.002&&c.z<=.002)continue;
-  vec2 uv=a.xy+chart/a.z,fw=fwidth(uv),f=abs(fract(uv+.5)-.5);
+  vec4 n0=gridN0[i],n1=gridN1[i],n2=gridN2[i],n3=gridN3[i],n4=gridN4[i];
+  if(n0.w<=.002)continue;
+  vec2 uv=n0.xy+chart/n0.z,fw=fwidth(uv),cell=floor(uv),near=floor(uv+.5),d=abs(uv-near);
+  float cy=floor(hgt/n0.z);
+  float rx=min(nestRing(near.x-1.,cy,cell.y,n2,n3,n4),nestRing(near.x,cy,cell.y,n2,n3,n4));
+  float rz=min(nestRing(cell.x,cy,near.y-1.,n2,n3,n4),nestRing(cell.x,cy,near.y,n2,n3,n4));
   float dense=1.-smoothstep(.033,.083,max(fw.x,fw.y));
-  float line=max(gridBand(f.x,fw.x,gridPx.x),gridBand(f.y,fw.y,gridPx.x))*a.w*dense;
-  if(c.z>.002){
-   vec2 lo=c.xy,e=min(abs(uv-lo),abs(uv-lo-1.)),tol=fw*gridPx.y;
-   vec2 inside=step(lo-tol,uv)*step(uv,lo+1.+tol);
-   line=max(line,max(gridBand(e.x,fw.x,gridPx.y)*inside.y,gridBand(e.y,fw.y,gridPx.y)*inside.x)*c.z);
-  }
-  lit=mix(lit,b.rgb,clamp(line,0.,1.));
+  float line=max(gridBand(d.x,fw.x,n2.w)*nestAlpha(rx,n0.w,n1.w),gridBand(d.y,fw.y,n2.w)*nestAlpha(rz,n0.w,n1.w))*dense;
+  lit=mix(lit,n1.rgb,clamp(line,0.,1.));
  }
  return lit;
 }
@@ -823,7 +831,7 @@ const loc = {
   phase: gl.getUniformLocation(prog, "texturePhase")
 };
 
-const gridPaintLoc = Object.fromEntries([ "gridPaintOn", "gridFrame", "gridEyeA", "gridGeo", "gridPx", "gridA", "gridB", "gridC" ].map(k => [ k, gl.getUniformLocation(prog, k) ]));
+const gridPaintLoc = Object.fromEntries([ "gridPaintOn", "gridFrame", "gridEyeA", "gridGeo", "gridN0", "gridN1", "gridN2", "gridN3", "gridN4" ].map(k => [ k, gl.getUniformLocation(prog, k) ]));
 let gridPaintActive = false;
 
 function setGridPaint(on) {
@@ -831,11 +839,11 @@ function setGridPaint(on) {
 }
 // Per-frame inputs for the painted ground grid: a sea-level anchor snapped to
 // 10 km near the player, the rotation from the camera frame into the anchor's
-// east/up/north frame, and per-scale line phase, opacity, colour and the
-// footprint of the cell the player is inside.
-function bindGridPaint(p, we, B) {
-  const R = radius(), wantLines = cfg.grid && cfg.gridSurfaceLines, wantCells = gridSizes.some((_, i) => gridCellEnabled(i));
-  gridPaintActive = gridPaintAvailable && active && !!p && (wantLines || wantCells);
+// east/up/north frame, and for each rank its phase, colour, opacity rule and
+// the visible cube block in anchor-relative cell indices.
+function bindGridPaint(p, we, B, nest) {
+  const R = radius();
+  gridPaintActive = gridPaintAvailable && active && !!p && cfg.grid && cfg.gridSurfaceLines && !!nest && nest.some(n => n);
   if (!gridPaintAvailable) return;
   setGridPaint(true);
   if (!gridPaintActive) return;
@@ -845,18 +853,21 @@ function bindGridPaint(p, we, B) {
   gl.uniformMatrix3fv(gridPaintLoc.gridFrame, false, frame);
   gl.uniform3fv(gridPaintLoc.gridEyeA, local(sub(we, A), BA));
   gl.uniform3f(gridPaintLoc.gridGeo, R, Math.sin(zA / R), Math.cos(zA / R));
-  const dpr = canvas.width / Math.max(1, canvas.clientWidth);
-  gl.uniform2f(gridPaintLoc.gridPx, cfg.gridPaintPixels * dpr, cfg.gridCellPixels * dpr);
-  const a = [], b = [], c = [], frac = v => v - Math.floor(v);
+  const dpr = canvas.width / Math.max(1, canvas.clientWidth), u = [ [], [], [], [], [] ];
   for (let i = 0; i < gridSizes.length; i++) {
-    const step = gridSizes[i], ox = frac(xA / step), oz = frac(zA / step), lines = wantLines && gridTierEnabled(i) ? groundGridOpacity(i, p.speed) : 0;
-    a.push(ox, oz, step, lines);
-    b.push(...gridColor(i), 0);
-    if (gridCellEnabled(i)) c.push(Math.floor(ox + (p.x - xA) / step), Math.floor(oz + (p.z - zA) / step), cfg.gridCellOpacity, 0); else c.push(0, 0, 0, 0);
+    const n = nest[i], step = gridSizes[i];
+    if (!n) {
+      for (const a of u) a.push(0, 0, 0, 0);
+      continue;
+    }
+    const bx = Math.floor(xA / step), bz = Math.floor(zA / step), { c, lo, hi } = n.block;
+    u[0].push(xA / step - bx, zA / step - bz, step, n.base);
+    u[1].push(...gridColor(i), n.keep);
+    u[2].push(c[0] - bx, c[2] - bz, c[1], cfg.gridRankWidth[i] * dpr);
+    u[3].push(lo[0] - bx, hi[0] - bx, lo[2] - bz, hi[2] - bz);
+    u[4].push(lo[1], hi[1], 0, 0);
   }
-  gl.uniform4fv(gridPaintLoc.gridA, a);
-  gl.uniform4fv(gridPaintLoc.gridB, b);
-  gl.uniform4fv(gridPaintLoc.gridC, c);
+  u.forEach((a, k) => gl.uniform4fv(gridPaintLoc["gridN" + k], a));
 }
 
 function view(eye, target, up = [ 0, 1, 0 ]) {
@@ -5127,116 +5138,235 @@ function unbindAttrs(l) {
   for (let n of Object.values(l.a)) gl.disableVertexAttribArray(n);
 }
 
-// The cell you are inside, per enabled scale: its 12 edges drawn as thin
-// beams that never fade with speed, so you can always read which 1 km or
-// 10 km block of space you are in. Its ground footprint is painted by the
-// terrain shader. The bottom face is skipped at sea level, where the
-// painted footprint already marks it.
-const cellBuffers = gridSizes.map(() => ({
-  line: gl.createBuffer(),
-  key: "",
-  count: 0,
-  origin: [ 0, 0, 0 ],
-  top: 0
-}));
+// Nested cube grid. Every rank (1 m ... 10,000 km) draws the cell you are in
+// ("cell 0") plus rings of neighbouring cells out to a chosen radius, each
+// ring fainter by a set factor, never spilling outside the next rank's cell 0.
+// Lines are thin beams (about 1/2500 of the cell) held to a chosen screen
+// width. Cell 0 follows your feet on the ground and your head in flight.
+// A rank fades automatically once its cells stream past too fast to read.
+const NEST_FULL_RATE = 3, NEST_GONE_RATE = 12;
 
-function gridCellEnabled(i) {
-  return cfg.grid && !!cfg.gridCellScales[i] && gridSizes[i] / radius() <= Math.PI / 2;
+function lengthText(m) {
+  return m < 1e3 ? Math.round(m) + " m" : (m / 1e3).toLocaleString("en-CA", { maximumFractionDigits: 3, useGrouping: false }) + " km";
 }
 
-function gridCellBounds(i, p) {
-  const step = gridSizes[i], latMax = Math.PI / 2 * radius(), x0 = Math.floor(p.x / step) * step, z0 = Math.floor(p.z / step) * step, y0 = Math.max(0, Math.floor(p.y / step) * step);
-  return {
-    x0: x0,
-    x1: x0 + step,
-    z0: Math.max(-latMax, z0),
-    z1: Math.min(latMax, z0 + step),
-    y0: y0,
-    y1: y0 + step
-  };
+function rankSpeedFade(i, speed) {
+  const rate = Math.max(0, speed || 0) / gridSizes[i];
+  return rate <= NEST_FULL_RATE ? 1 : 1 - smooth(Math.log(rate / NEST_FULL_RATE) / Math.log(NEST_GONE_RATE / NEST_FULL_RATE));
 }
 
-function gridCellReach(p) {
+function rankEnabled(i) {
+  return cfg.grid && !!cfg.gridRankEnabled[i] && gridSizes[i] / radius() <= Math.PI / 2;
+}
+
+function gridAnchor(p) {
+  if (p.grounded) return [ p.x, Math.max(0, p.y), p.z ];
+  const B = basis(p.x, p.z), head = add(world([ p.x, p.y, p.z ]), global(mul(bodyFrame(p).u, .3), B)), c = chart(head);
+  return [ c[0], Math.max(0, c[1]), c[2] ];
+}
+
+function rankBlock(i, a) {
+  const step = gridSizes[i], r = clamp(Math.round(cfg.gridRankRadius[i]), 0, 9), c = a.map(v => Math.floor(v / step)), lo = c.map(v => v - r), hi = c.map(v => v + r);
+  if (i + 1 < gridSizes.length) {
+    const parent = a.map(v => Math.floor(v / gridSizes[i + 1]) * 10);
+    for (let k = 0; k < 3; k++) {
+      lo[k] = Math.max(lo[k], parent[k]);
+      hi[k] = Math.min(hi[k], parent[k] + 9);
+    }
+  }
+  const zMax = Math.floor(Math.PI / 2 * radius() / step);
+  lo[1] = Math.max(lo[1], 0);
+  lo[2] = Math.max(lo[2], -zMax - 1);
+  hi[2] = Math.min(hi[2], zMax);
+  return { step: step, c: c, lo: lo, hi: hi };
+}
+
+// Per-frame rank state: null when a rank is off or fully faded.
+function computeNest(p) {
+  if (!p || !cfg.grid) return null;
+  const a = gridAnchor(p);
+  return gridSizes.map((_, i) => {
+    if (!rankEnabled(i)) return null;
+    const fade = rankSpeedFade(i, p.speed), base = cfg.gridRankAlpha[i] * fade;
+    if (base < .005) return null;
+    return { block: rankBlock(i, a), base: base, keep: 1 - cfg.gridRankFalloff[i], fade: fade };
+  });
+}
+
+function nestReach(nest) {
   let top = 0;
-  for (let i = 0; i < gridSizes.length; i++) if (gridCellEnabled(i)) top = Math.max(top, gridCellBounds(i, p).y1);
+  if (nest) nest.forEach((n, i) => {
+    if (n) top = Math.max(top, (n.block.hi[1] + 1) * gridSizes[i]);
+  });
   return top;
 }
 
-function buildCellFrame(i, p) {
-  const g = cellBuffers[i], b = gridCellBounds(i, p), R = radius(), key = [ R, b.x0, b.z0, b.y0, updateWorldKey() ].join(",");
+const nestVS = "precision " + precision + " float;attribute vec3 a;attribute vec3 b;attribute vec2 corner;attribute float ring;uniform mat4 rot;uniform mat4 proj;uniform vec2 viewport;uniform float thickness;uniform float minPixel;uniform float maxPixel;uniform vec3 tileRel;uniform float base;uniform float keep;varying float alpha;void main(){vec3 A=a+tileRel,B=b+tileRel;vec4 va=rot*vec4(A,1.),vb=rot*vec4(B,1.);float nearZ=-.16;alpha=ring<.5?base:base*pow(max(keep,.0001),ring);if(alpha<.002||(va.z>nearZ&&vb.z>nearZ)){gl_Position=vec4(2.,2.,2.,1.);alpha=0.;return;}if(va.z>nearZ){float t=(nearZ-va.z)/(vb.z-va.z);va=mix(va,vb,t);}if(vb.z>nearZ){float t=(nearZ-vb.z)/(va.z-vb.z);vb=mix(vb,va,t);}vec4 ca=proj*va,cb=proj*vb;vec2 delta=(cb.xy/cb.w-ca.xy/ca.w)*viewport;float len=length(delta);vec2 n=len>.0001?vec2(-delta.y,delta.x)/len:vec2(0.,1.);vec4 c=mix(ca,cb,corner.x);float px=max(minPixel,thickness*proj[1][1]*viewport.y/(2.*c.w));if(maxPixel>0.)px=min(px,maxPixel);c.xy+=n*corner.y*px/viewport*c.w;gl_Position=c;}";
+
+const nestFS = "precision " + precision + " float;uniform vec3 color;varying float alpha;void main(){if(alpha<.002)discard;gl_FragColor=vec4(color,alpha);}";
+
+const np = locations(makeProgram(nestVS, nestFS), [ "a", "b", "corner", "ring" ], [ "rot", "proj", "viewport", "thickness", "minPixel", "maxPixel", "tileRel", "base", "keep", "color" ]);
+
+const nestBuffers = gridSizes.map(() => ({
+  line: gl.createBuffer(),
+  label: gl.createBuffer(),
+  owners: gl.createBuffer(),
+  key: "",
+  labelKey: "",
+  count: 0,
+  labelCount: 0,
+  origin: [ 0, 0, 0 ]
+}));
+
+function buildNest(i, n) {
+  const g = nestBuffers[i], R = radius(), { step, c, lo, hi } = n.block, key = [ R, ...c, ...lo, ...hi, updateWorldKey() ].join(",");
   if (g.key === key) return g;
   g.key = key;
-  g.top = b.y1;
-  g.origin = world([ (b.x0 + b.x1) / 2, b.y0, (b.z0 + b.z1) / 2 ]);
-  const v = [], P = (x, y, z) => sub(world([ x, y, z ]), g.origin);
-  const emit = (A, B) => {
-    if (gridInstancing) v.push(...A, ...B, 0); else for (const c of corners) v.push(...A, ...B, ...c, 0);
+  g.labelKey = "";
+  const latMax = Math.PI / 2 * R, zc = z => clamp(z * step, -latMax, latMax);
+  g.origin = world([ (c[0] + .5) * step, c[1] * step, zc(c[2] + .5) ]);
+  const v = [], P = (x, y, z) => sub(world([ x * step, y * step, zc(z) ]), g.origin);
+  const ring = (x, y, z) => x < lo[0] || x > hi[0] || y < lo[1] || y > hi[1] || z < lo[2] || z > hi[2] ? Infinity : Math.max(Math.abs(x - c[0]), Math.abs(y - c[1]), Math.abs(z - c[2]));
+  const emit = (A, B, rg) => {
+    if (gridInstancing) v.push(...A, ...B, rg); else for (const k of corners) v.push(...A, ...B, ...k, rg);
   };
-  // Subdivide long arcs so big cells hug the planet's curvature.
-  const arc = (y, fixed, alongX) => {
-    const lo = alongX ? b.x0 : b.z0, hi = alongX ? b.x1 : b.z1, n = Math.max(1, Math.min(256, Math.ceil((hi - lo) / R / .002)));
-    for (let k = 0; k < n; k++) {
-      const s0 = mix(lo, hi, k / n), s1 = mix(lo, hi, (k + 1) / n);
-      emit(alongX ? P(s0, y, fixed) : P(fixed, y, s0), alongX ? P(s1, y, fixed) : P(fixed, y, s1));
+  // Each edge is shared by four cells; it takes the strongest (lowest) ring among them.
+  const seg = Math.max(1, Math.min(256, Math.ceil(step / R / .002)));
+  for (let Y = lo[1]; Y <= hi[1] + 1; Y++) {
+    for (let Z = lo[2]; Z <= hi[2] + 1; Z++) for (let x = lo[0]; x <= hi[0]; x++) {
+      const rg = Math.min(ring(x, Y - 1, Z - 1), ring(x, Y, Z - 1), ring(x, Y - 1, Z), ring(x, Y, Z));
+      if (rg < Infinity) for (let k = 0; k < seg; k++) emit(P(x + k / seg, Y, Z), P(x + (k + 1) / seg, Y, Z), rg);
     }
-  };
-  for (const y of b.y0 > 0 ? [ b.y0, b.y1 ] : [ b.y1 ]) {
-    arc(y, b.z0, true);
-    arc(y, b.z1, true);
-    arc(y, b.x0, false);
-    arc(y, b.x1, false);
+    for (let X = lo[0]; X <= hi[0] + 1; X++) for (let z = lo[2]; z <= hi[2]; z++) {
+      const rg = Math.min(ring(X - 1, Y - 1, z), ring(X, Y - 1, z), ring(X - 1, Y, z), ring(X, Y, z));
+      if (rg < Infinity) for (let k = 0; k < seg; k++) emit(P(X, Y, z + k / seg), P(X, Y, z + (k + 1) / seg), rg);
+    }
   }
-  for (const x of [ b.x0, b.x1 ]) for (const z of [ b.z0, b.z1 ]) emit(P(x, b.y0, z), P(x, b.y1, z));
+  for (let X = lo[0]; X <= hi[0] + 1; X++) for (let Z = lo[2]; Z <= hi[2] + 1; Z++) for (let y = lo[1]; y <= hi[1]; y++) {
+    const rg = Math.min(ring(X - 1, y, Z - 1), ring(X, y, Z - 1), ring(X - 1, y, Z), ring(X, y, Z));
+    if (rg < Infinity) emit(P(X, y, Z), P(X, y + 1, Z), rg);
+  }
   gl.bindBuffer(gl.ARRAY_BUFFER, g.line);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.DYNAMIC_DRAW);
   g.count = gridInstancing ? v.length / 7 * 6 : v.length / 9;
   return g;
 }
 
-function drawCellFrames(p, eye, rot, proj, w, h) {
-  if (!cfg.grid || cfg.gridCellOpacity <= 0) return;
-  const pr = sub(world([ p.x, p.y, p.z ]), eye), dpr = w / Math.max(1, canvas.clientWidth);
+// Height labels: halfway up each of cell 0's four vertical edges, text starting
+// just right of the line.
+function buildNestLabels(i, n, g) {
+  if (g.labelKey === g.key) return;
+  g.labelKey = g.key;
+  const R = radius(), { step, c } = n.block, latMax = Math.PI / 2 * R, str = lengthText(step), layout = gridTextLayout(str), shift = ctx.measureText(str).width / 128 + .3, out = [];
+  for (const dx of [ 0, 1 ]) for (const dz of [ 0, 1 ]) {
+    const centre = sub(world([ (c[0] + dx) * step, (c[1] + .5) * step, clamp((c[2] + dz) * step, -latMax, latMax) ]), g.origin);
+    for (const { left, right, uv0, uv1 } of layout) {
+      const record = [ ...centre, left + shift, right + shift, -.5, .5, uv0, uv1, 0, 0, 0, 0 ];
+      if (gridInstancing) out.push(...record); else for (const q of corners) out.push(...record, ...q);
+    }
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, g.label);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(out), gl.DYNAMIC_DRAW);
+  g.labelCount = out.length / (gridInstancing ? 13 : 15);
+  gl.bindBuffer(gl.ARRAY_BUFFER, g.owners);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(g.labelCount), gl.DYNAMIC_DRAW);
+}
+
+function drawNest(nest, p, eye, rot, proj, w, h) {
+  if (!nest || !nest.some(n => n)) return;
+  const dpr = w / Math.max(1, canvas.clientWidth);
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   gl.enable(gl.DEPTH_TEST);
   gl.depthMask(false);
+  gl.useProgram(np.pr);
+  if (logDepth) gl.uniform1f(np.u.logFar, depthFactor);
+  gl.uniformMatrix4fv(np.u.rot, false, rot);
+  gl.uniformMatrix4fv(np.u.proj, false, proj);
+  gl.uniform2f(np.u.viewport, w, h);
+  // Fine ranks first, so a coarser rank's colour wins where borders coincide.
   for (let i = 0; i < gridSizes.length; i++) {
-    if (!gridCellEnabled(i)) continue;
-    const g = buildCellFrame(i, p);
+    const n = nest[i];
+    if (!n) continue;
+    const g = buildNest(i, n);
     if (!g.count) continue;
-    gl.useProgram(gp.pr);
-    if (logDepth) gl.uniform1f(gp.u.logFar, depthFactor);
-    gl.uniformMatrix4fv(gp.u.rot, false, rot);
-    gl.uniformMatrix4fv(gp.u.proj, false, proj);
-    gl.uniform2f(gp.u.viewport, w, h);
-    // A real beam about 1/2500 of the cell wide, held between the chosen
-    // screen width and twice that, so it reads as a thin line from afar
-    // and only swells a little when you fly right up to it.
-    gl.uniform1f(gp.u.thickness, gridSizes[i] / 2500);
-    gl.uniform1f(gp.u.minPixel, cfg.gridCellPixels * dpr);
-    gl.uniform1f(gp.u.maxPixel, cfg.gridCellPixels * 2 * dpr);
-    gl.uniform1f(gp.u.fadeRange, 1e15);
-    gl.uniform1f(gp.u.nearRange, 1e14);
-    gl.uniform1f(gp.u.opacity, cfg.gridCellOpacity);
-    gl.uniform3fv(gp.u.playerRel, pr);
-    gl.uniform3fv(gp.u.tileRel, sub(g.origin, eye));
-    gl.uniform4fv(gp.u.higher, [ 0, 0, 0, 0 ]);
-    gl.uniform4fv(gp.u.higherExtra, [ 0, 0, 0, 0 ]);
-    gl.uniform3fv(gp.u.color, gridColor(i));
+    gl.uniform1f(np.u.thickness, gridSizes[i] / 2500);
+    gl.uniform1f(np.u.minPixel, cfg.gridRankWidth[i] * dpr);
+    gl.uniform1f(np.u.maxPixel, cfg.gridRankWidth[i] * 2 * dpr);
+    gl.uniform3fv(np.u.tileRel, sub(g.origin, eye));
+    gl.uniform1f(np.u.base, n.base);
+    gl.uniform1f(np.u.keep, n.keep);
+    gl.uniform3fv(np.u.color, gridColor(i));
     gl.bindBuffer(gl.ARRAY_BUFFER, g.line);
     if (gridInstancing) {
-      let attrs = [ [ "a", 3, 0 ], [ "b", 3, 12 ], [ "priority", 1, 24 ] ];
-      bindAttrs(gp, attrs, 28);
-      for (let [ name ] of attrs) gridInstancing.vertexAttribDivisorANGLE(gp.a[name], 1);
+      const attrs = [ [ "a", 3, 0 ], [ "b", 3, 12 ], [ "ring", 1, 24 ] ];
+      bindAttrs(np, attrs, 28);
+      for (const [ name ] of attrs) gridInstancing.vertexAttribDivisorANGLE(np.a[name], 1);
       gl.bindBuffer(gl.ARRAY_BUFFER, gridCornerBuffer);
-      bindAttrs(gp, [ [ "corner", 2, 0 ] ], 8);
+      bindAttrs(np, [ [ "corner", 2, 0 ] ], 8);
       gridInstancing.drawArraysInstancedANGLE(gl.TRIANGLES, 0, 6, g.count / 6);
-      for (let [ name ] of attrs) gridInstancing.vertexAttribDivisorANGLE(gp.a[name], 0);
+      for (const [ name ] of attrs) gridInstancing.vertexAttribDivisorANGLE(np.a[name], 0);
     } else {
-      bindAttrs(gp, [ [ "a", 3, 0 ], [ "b", 3, 12 ], [ "corner", 2, 24 ], [ "priority", 1, 32 ] ], 36);
+      bindAttrs(np, [ [ "a", 3, 0 ], [ "b", 3, 12 ], [ "corner", 2, 24 ], [ "ring", 1, 32 ] ], 36);
       gl.drawArrays(gl.TRIANGLES, 0, g.count);
     }
-    unbindAttrs(gp);
+    unbindAttrs(np);
+  }
+  if (cfg.labels) {
+    gl.useProgram(lp.pr);
+    if (logDepth) gl.uniform1f(lp.u.logFar, depthFactor);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, labelAtlas);
+    gl.uniform1i(lp.u.atlas, 0);
+    if (groundDepthSupported) {
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, labelAtlas);
+      gl.uniform1i(lp.u.groundSceneDepth, 2);
+      gl.uniform1f(lp.u.groundDepthEnabled, 0);
+      gl.activeTexture(gl.TEXTURE0);
+    }
+    gl.uniformMatrix4fv(lp.u.rot, false, rot);
+    gl.uniformMatrix4fv(lp.u.proj, false, proj);
+    gl.uniform1f(lp.u.pixelScale, proj[5] * h * .5);
+    gl.uniform1f(lp.u.maxPixels, cfg.labelMaxPixels * h / Math.max(1, canvas.clientHeight));
+    gl.uniform1fv(lp.u["tierOpacity[0]"], new Float32Array(8));
+    gl.uniform1fv(lp.u["tierRange[0]"], new Float32Array(8).fill(1));
+    gl.uniform1f(lp.u.groundPass, 0);
+    gl.uniform1f(lp.u.fadeRange, 1e15);
+    gl.uniform1f(lp.u.nearRange, 1e14);
+    gl.uniform3fv(lp.u.playerRel, sub(world([ p.x, p.y, p.z ]), eye));
+    gl.depthFunc(gl.LEQUAL);
+    for (let i = 0; i < gridSizes.length; i++) {
+      const n = nest[i];
+      if (!n || !cfg.gridRankLabels[i]) continue;
+      const g = nestBuffers[i];
+      buildNestLabels(i, n, g);
+      if (!g.labelCount) continue;
+      gl.uniform3fv(lp.u.tileRel, sub(g.origin, eye));
+      gl.uniform1f(lp.u.size, gridSizes[i] * .12);
+      gl.uniform1f(lp.u.opacity, clamp(n.base * cfg.labelOpacityMultiplier / Math.max(.001, cfg.gridRankAlpha[i]) * Math.max(.35, cfg.gridRankAlpha[i]), 0, 1));
+      gl.uniform3fv(lp.u.color, gridColor(i));
+      gl.bindBuffer(gl.ARRAY_BUFFER, g.label);
+      const attrs = [ [ "center", 3, 0 ], [ "bounds", 4, 12 ], [ "uvRange", 2, 28 ], [ "secondary", 1, 36 ], [ "tangent", 3, 40 ] ];
+      if (gridInstancing) {
+        bindAttrs(lp, attrs, 52);
+        for (const [ name ] of attrs) gridInstancing.vertexAttribDivisorANGLE(lp.a[name], 1);
+        gl.bindBuffer(gl.ARRAY_BUFFER, g.owners);
+        bindAttrs(lp, [ [ "owners", 1, 0 ] ], 4);
+        gridInstancing.vertexAttribDivisorANGLE(lp.a.owners, 1);
+        gl.bindBuffer(gl.ARRAY_BUFFER, gridCornerBuffer);
+        bindAttrs(lp, [ [ "corner", 2, 0 ] ], 8);
+        gridInstancing.drawArraysInstancedANGLE(gl.TRIANGLES, 0, 6, g.labelCount);
+        for (const [ name ] of attrs) gridInstancing.vertexAttribDivisorANGLE(lp.a[name], 0);
+        gridInstancing.vertexAttribDivisorANGLE(lp.a.owners, 0);
+      } else {
+        bindAttrs(lp, [ ...attrs, [ "corner", 2, 52 ] ], 60);
+        gl.bindBuffer(gl.ARRAY_BUFFER, g.owners);
+        bindAttrs(lp, [ [ "owners", 1, 0 ] ], 4);
+        gl.drawArrays(gl.TRIANGLES, 0, g.labelCount);
+      }
+      unbindAttrs(lp);
+    }
   }
   gl.depthMask(true);
   gl.disable(gl.BLEND);
@@ -6066,8 +6196,9 @@ function render(dt = 0) {
     canvas.width = w;
     canvas.height = h;
   }
-  updateSmartGrid(active ? p : null);
-  if (active) beginGroundDepth(w, h, p); else groundDepthReady = false;
+  // The old lattice's ground-label depth pass is no longer needed.
+  groundDepthReady = false;
+  const nest = active ? computeNest(p) : null;
   gl.viewport(0, 0, w, h);
   gl.clearColor(.68, .76, .8, 1);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -6087,7 +6218,7 @@ function render(dt = 0) {
     we = add(pos, global(eye, B));
     target = add(eye, f);
   }
-  let fov = 2 * Math.atan(Math.tan(horizontalToVerticalFov(cfg.fov, w / h) / 2) / zoom), R = radius(), far = Math.max(15e3, Math.hypot(...we) + R + Math.max(cfg.maxHeight, active ? gridCellReach(p) : 0) + 1e3), projection = perspective(fov, w / h, .12, far), vm = view(eye, target, up), rot = vm.slice();
+  let fov = 2 * Math.atan(Math.tan(horizontalToVerticalFov(cfg.fov, w / h) / 2) / zoom), R = radius(), far = Math.max(15e3, Math.hypot(...we) + R + Math.max(cfg.maxHeight, nestReach(nest)) + 1e3), projection = perspective(fov, w / h, .12, far), vm = view(eye, target, up), rot = vm.slice();
   rot[12] = rot[13] = rot[14] = 0;
   let M = [ B[0][0], B[1][0], B[2][0], B[0][1], B[1][1], B[2][1], B[0][2], B[1][2], B[2][2] ], M4 = [ M[0], M[1], M[2], 0, M[3], M[4], M[5], 0, M[6], M[7], M[8], 0, 0, 0, 0, 1 ], wr = matmul(rot, M4), vp = matmul(projection, rot);
   updateTerrainView(p, we, global([ -rot[2], -rot[6], -rot[10] ], B), global([ rot[0], rot[4], rot[8] ], B), global([ rot[1], rot[5], rot[9] ], B), projection, w, h, zoom);
@@ -6105,7 +6236,7 @@ function render(dt = 0) {
   gl.uniform1i(loc.tex, 0);
   gl.uniform1f(loc.material, cfg.terrainMaterials ? 1 : 0);
   gl.uniform1f(loc.textureStrength, cfg.landscapeTextureStrength);
-  bindGridPaint(active ? p : null, we, B);
+  bindGridPaint(active ? p : null, we, B, nest);
   drawPlanet(we, M, B, rot, projection, far);
   setGridPaint(false);
   drawClouds(eye, target, w / h, fov, up, B, we);
@@ -6121,8 +6252,7 @@ function render(dt = 0) {
   }
   finishGroundDepth(w, h);
   if (active) {
-    drawGrid(p, we, wr, projection, w, h, zoom);
-    drawCellFrames(p, we, wr, projection, w, h);
+    drawNest(nest, p, we, wr, projection, w, h);
     refreshPrediction(p);
     drawPrediction(p, we, wr, projection, w, h);
   }
@@ -6863,140 +6993,42 @@ function buildSettings() {
   small(geo, "Layered spherical Perlin heightfield with warped ridges, mountain belts, carved valleys and fine rock relief. A multi-candidate search selects a natural high point near the configured elevation ceiling; selected high points have asymmetric rocky launch ledges with snow on gentler high-altitude surfaces.");
   let global = field("Grid");
   global.className = "grid-global";
-  const smartGrid = smartGridOn(), resetGridBuffers = () => {
-    for (let g of allGridBuffers) g.key = "";
+  const resetGridBuffers = () => {
+    for (const g of nestBuffers) g.key = "";
   };
-  select(global, "Grid mode", [ [ "smart", "Smart · automatic (recommended)" ], [ "auto", "Advanced · per-scale crossing time" ], [ "manual", "Manual · per-scale fixed opacity" ] ], () => cfg.gridMode, v => {
-    cfg.gridMode = v;
-    resetGridBuffers();
-    buildSettings();
-  });
   check(global, "Show grid", () => cfg.grid, v => cfg.grid = v);
-  check(global, gridPaintAvailable ? "Ground grid painted on terrain" : "Terrain-following surface grid", () => cfg.gridSurfaceLines, v => {
-    cfg.gridSurfaceLines = v;
-    resetGridBuffers();
-  });
-  check(global, "Altitude labels", () => cfg.labels, v => cfg.labels = v);
-  check(global, "Ground elevation labels", () => cfg.gridGroundLabels, v => {
-    cfg.gridGroundLabels = v;
-    resetGridBuffers();
-  });
-  check(global, "Relative altitude sublabels", () => cfg.gridRelativeLabels, v => {
-    cfg.gridRelativeLabels = v;
-    resetGridBuffers();
-  });
+  check(global, "Paint underground parts on the terrain", () => cfg.gridSurfaceLines, v => cfg.gridSurfaceLines = v);
+  if (!gridPaintAvailable) small(global, "This graphics device can't paint lines onto the terrain; underground lines are simply hidden.");
+  check(global, "Height labels", () => cfg.labels, v => cfg.labels = v);
+  small(global, "Each size (rank) draws the cell you are in at full strength, plus rings of neighbouring cells out to its radius, each ring fainter by its loss. A rank never reaches past the next size's cell. Your cell follows your feet on the ground and your head in flight. Ranks fade by themselves once their cells pass faster than 3 per second and are gone by 12 per second, so small cubes clear away as you speed up while big ones stay.");
+  range(global, "Label opacity", 0, 3, .05, () => cfg.labelOpacityMultiplier, v => cfg.labelOpacityMultiplier = v, v => v.toFixed(2) + "×");
+  range(global, "Maximum label screen size", 24, 144, 2, () => cfg.labelMaxPixels, v => cfg.labelMaxPixels = v, v => v + " px");
   let comparison = document.createElement("div");
   comparison.className = "grid-comparison";
-  if (smartGrid) {
-    const percent = v => Math.round(v * 100) + "%";
-    small(global, "Smart grid picks the useful scales for you. Each colour is ten times the one before (1 m, 10 m, 100 m, 1 km …). A scale fades out when its lines stream past too fast to read, or when it would be too dense to see from your height, and faded scales are not built at all.");
-    let maxControl, minControl;
-    maxControl = range(global, "Maximum opacity", 0, 1, .01, () => cfg.gridMaxOpacity, v => {
-      cfg.gridMaxOpacity = v;
-      if (cfg.gridMinOpacity > v) {
-        cfg.gridMinOpacity = v;
-        minControl.refresh();
-      }
-    }, percent);
-    minControl = range(global, "Minimum opacity", 0, 1, .01, () => cfg.gridMinOpacity, v => {
-      cfg.gridMinOpacity = v;
-      if (cfg.gridMaxOpacity < v) {
-        cfg.gridMaxOpacity = v;
-        maxControl.refresh();
-      }
-    }, percent);
-    small(global, "The scale that matters most right now draws at maximum opacity; larger scales step down toward minimum.");
-    range(global, "Fade a scale once it passes faster than", 1, 30, .5, () => cfg.gridFadeSpeed, v => cfg.gridFadeSpeed = v, v => v + " cells/s · 10 m grid halves at " + fmt(v * 36) + " km/h");
-    small(global, "Lower values clear fine lines sooner as you speed up.");
-    const colours = document.createElement("div");
-    colours.className = "grid-smart-colours";
-    colours.style.cssText = "display:flex;flex-wrap:wrap;gap:6px 12px;margin:8px 0";
-    for (let i = 0; i < gridSizes.length; i++) {
-      const item = document.createElement("label"), input = document.createElement("input");
-      item.style.cssText = "display:flex;align-items:center;gap:5px;margin:0";
-      input.type = "color";
-      input.value = cfg.gridHex[i];
-      input.setAttribute("aria-label", formatDistance(gridSizes[i]) + " grid colour");
-      input.oninput = () => {
-        const v = parseGridHex(input.value);
-        if (v) cfg.gridHex[i] = v;
-      };
-      item.append(input, formatDistance(gridSizes[i]));
-      colours.appendChild(item);
-    }
-    const coloursLabel = document.createElement("label");
-    coloursLabel.textContent = "Grid colours";
-    global.append(coloursLabel, colours);
-    buttons(global, [ [ 0, "Restore default colours" ] ], () => {
-      cfg.gridHex = defaults.gridHex.slice();
-      buildSettings();
-    });
-    range(global, "Scales shown at once", 1, 4, 1, () => cfg.gridVisibleScales, v => cfg.gridVisibleScales = v, v => v + (v === 1 ? " scale" : " scales"));
-    select(global, "Grid detail", [ [ "low", "Low · fastest" ], [ "balanced", "Balanced" ], [ "high", "High · reaches farther" ] ], () => cfg.gridDetail, v => {
-      cfg.gridDetail = v;
-      resetGridBuffers();
-    });
-    small(global, "Detail sets how far each scale reaches around you. Lower it if the grid costs frame rate.");
-    range(global, "Label opacity", 0, 3, .05, () => cfg.labelOpacityMultiplier, v => cfg.labelOpacityMultiplier = v, v => v.toFixed(2) + "×");
-    range(global, "Maximum label screen size", 24, 144, 2, () => cfg.labelMaxPixels, v => cfg.labelMaxPixels = v, v => v + " px");
-    buttons(global, [ [ 0, "Reset smart grid defaults" ] ], () => {
-      for (const k of [ "gridMinOpacity", "gridMaxOpacity", "gridFadeSpeed", "gridVisibleScales", "gridDetail", "labelOpacityMultiplier", "labelMaxPixels" ]) cfg[k] = defaults[k];
-      resetGridBuffers();
-      buildSettings();
-    });
-    small(global, "Per-scale tuning is in the Advanced and Manual modes.");
-  } else {
-    small(global, "Individual label checkboxes remain saved even when master labels are off. Relative sublabels show the signed height of each grid marker relative to the original summit spawn.");
-    range(global, "Master opacity", 0, 1, .01, () => cfg.master, v => cfg.master = v, v => Math.round(v * 100) + "%");
-    range(global, "Label opacity multiplier", 0, 3, .05, () => cfg.labelOpacityMultiplier, v => cfg.labelOpacityMultiplier = v, v => v.toFixed(2) + "×");
-    range(global, "Maximum label screen size", 24, 144, 2, () => cfg.labelMaxPixels, v => cfg.labelMaxPixels = v, v => v + " px");
-    small(global, "Each vertex has one camera-facing altitude label above the intersection and a half-size spawn-relative altitude below. Ground-contact pairs sit just above the surface, with exact ground elevation. Continuous terrain-following lines retain their grid color, width, opacity and highest-visible-tier ownership.");
-    small(global, "Crossing time = cell size / total 3-D speed. Short times mean fast travel. A 2 m/s reference keeps grids useful at rest. Ground distance and optical detail have independent controls.");
-    buttons(global, [ [ 0, "Reset grid visibility defaults" ] ], () => {
-      for (const k of [ "gridTimeFast", "gridTimeFullFast", "gridTimeFullSlow", "gridTimeSlow", "gridOpacityMin", "gridOpacityMax", "gridOpacityBelow", "gridOpacityAbove", "gridGroundEnabled", "gridGroundLabelEnabled", "gridGroundMode", "gridGroundNear", "gridGroundFar", "gridGroundOpacity", "gridOpticalAir", "gridOpticalGround", "gridOpticalMinPx", "gridOpticalFullPx", "gridOpticalMaxPx", "gridOpticalOverride", "gridMode", "ranges", "gridRangeMin" ]) cfg[k] = JSON.parse(JSON.stringify(defaults[k]));
-      buildSettings();
-    });
-    body.appendChild(comparison);
-    function applyGridColumns() {
-      if (cfg.settingsColumnsMode === "manual") comparison.style.setProperty("--manual-grid-cols", String(cfg.settingsColumns)); else comparison.style.removeProperty("--manual-grid-cols");
-      columnSlider.i.disabled = cfg.settingsColumnsMode !== "manual";
-    }
-    select(global, "Grid card layout", [ [ "auto", "Automatic · 1 / 2 / 4 / 8 columns" ], [ "manual", "Manual column count" ] ], () => cfg.settingsColumnsMode, v => {
-      cfg.settingsColumnsMode = v;
-      applyGridColumns();
-    });
-    let columnSlider = range(global, "Grid cards per row", 1, 8, 1, () => cfg.settingsColumns, v => {
-      cfg.settingsColumns = v;
-      applyGridColumns();
-    }, v => v + " columns");
-    columnSlider.i.id = "gridColumnsSlider";
-    buttons(global, [ [ 1, "1" ], [ 2, "2" ], [ 4, "4" ], [ 7, "7" ], [ 8, "8" ] ], v => {
-      cfg.settingsColumns = v;
-      cfg.settingsColumnsMode = "manual";
-      buildSettings();
-    });
-    small(global, "Copy to all transfers time and distance settings across every scale. Optical detail uses field of view and a bounded camera-focus patch.");
+  body.appendChild(comparison);
+  function applyGridColumns() {
+    if (cfg.settingsColumnsMode === "manual") comparison.style.setProperty("--manual-grid-cols", String(cfg.settingsColumns)); else comparison.style.removeProperty("--manual-grid-cols");
+    columnSlider.i.disabled = cfg.settingsColumnsMode !== "manual";
+  }
+  select(global, "Rank card layout", [ [ "auto", "Automatic columns" ], [ "manual", "Manual column count" ] ], () => cfg.settingsColumnsMode, v => {
+    cfg.settingsColumnsMode = v;
     applyGridColumns();
-    buttons(global, [ [ 0, "Restore default grid colors" ] ], () => {
-      cfg.gridHex = defaults.gridHex.slice();
-      buildSettings();
-    });
-  }
-  let cellField = field("Grid · cell you're inside");
-  cellField.className = "grid-global";
-  small(cellField, "Always draws the one cell you are inside at the chosen sizes, as a thin frame that never fades with speed, so turning the camera around shows the box of space you are flying in. Its outline is painted onto the ground beneath you.");
-  for (let i = 2; i < gridSizes.length; i++) {
-    const tooBig = gridSizes[i] / radius() > Math.PI / 2;
-    check(cellField, formatDistance(gridSizes[i]) + " cell" + (tooBig ? " (larger than this planet)" : ""), () => !!cfg.gridCellScales[i], v => cfg.gridCellScales[i] = v);
-    const label = cellField.lastElementChild;
-    label.style.borderLeft = "4px solid " + cfg.gridHex[i];
-    label.style.paddingLeft = "6px";
-  }
-  range(cellField, "Frame width", 1, 16, .5, () => cfg.gridCellPixels, v => cfg.gridCellPixels = v, v => v + " px");
-  range(cellField, "Frame opacity", 0, 1, .01, () => cfg.gridCellOpacity, v => cfg.gridCellOpacity = v, v => Math.round(v * 100) + "%");
-  if (gridPaintAvailable) range(cellField, "Painted ground line width", .5, 8, .5, () => cfg.gridPaintPixels, v => cfg.gridPaintPixels = v, v => v + " px");
-  buttons(cellField, [ [ 0, "Reset cell frame defaults" ] ], () => {
-    for (const k of [ "gridCellScales", "gridCellPixels", "gridCellOpacity", "gridPaintPixels" ]) cfg[k] = JSON.parse(JSON.stringify(defaults[k]));
+  });
+  let columnSlider = range(global, "Rank cards per row", 1, 8, 1, () => cfg.settingsColumns, v => {
+    cfg.settingsColumns = v;
+    applyGridColumns();
+  }, v => v + " columns");
+  columnSlider.i.id = "gridColumnsSlider";
+  buttons(global, [ [ 4, "4" ], [ 8, "8 · all in a row" ] ], v => {
+    cfg.settingsColumns = v;
+    cfg.settingsColumnsMode = "manual";
+    buildSettings();
+  });
+  applyGridColumns();
+  buttons(global, [ [ 0, "Restore default colours" ], [ 1, "Reset all grid settings" ] ], v => {
+    const keys = v ? [ "gridHex", "gridRankEnabled", "gridRankRadius", "gridRankAlpha", "gridRankFalloff", "gridRankWidth", "gridRankLabels", "labelOpacityMultiplier", "labelMaxPixels", "gridSurfaceLines", "labels", "grid" ] : [ "gridHex" ];
+    for (const k of keys) cfg[k] = JSON.parse(JSON.stringify(defaults[k]));
+    resetGridBuffers();
     buildSettings();
   });
   const speedLimit = MAX_CONFIG_SPEED, speedStopsUI = [ 0 ];
@@ -7090,172 +7122,49 @@ function buildSettings() {
     refresh();
     return refresh;
   }
-  for (let i = 0; i < (smartGrid ? 0 : gridSizes.length); i++) {
-    let f = document.createElement("fieldset"), legend = document.createElement("legend");
-    legend.textContent = formatDistance(gridSizes[i]);
+  const percentText = v => Math.round(v * 100) + "%";
+  for (let i = 0; i < gridSizes.length; i++) {
+    const f = document.createElement("fieldset"), legend = document.createElement("legend"), rings = document.createElement("small");
+    legend.textContent = lengthText(gridSizes[i]);
     f.appendChild(legend);
-    comparison.appendChild(f);
     f.style.borderColor = cfg.gridHex[i];
-    check(f, "Enable this grid level", () => cfg.gridEnabled[i], v => cfg.gridEnabled[i] = v);
-    check(f, "Show altitude labels", () => cfg.gridLabels[i], v => {
-      cfg.gridLabels[i] = v;
-      for (const buffers of [ gridBuffers, groundGridBuffers, zoomAirBuffers, zoomGroundBuffers ]) buffers[i].key = "";
-    });
-    let color = document.createElement("input"), hex = document.createElement("input"), colorLabel = document.createElement("label"), colorRow = document.createElement("div");
-    color.type = "color";
-    color.value = cfg.gridHex[i];
-    color.setAttribute("aria-label", "Grid line and label color");
-    hex.type = "text";
-    hex.value = cfg.gridHex[i];
-    hex.maxLength = 7;
-    hex.spellcheck = false;
-    hex.autocomplete = "off";
-    hex.setAttribute("aria-label", formatDistance(gridSizes[i]) + " RGB hex color");
-    hex.placeholder = "#RRGGBB";
-    colorLabel.textContent = "Line and label color";
-    f.appendChild(colorLabel);
-    colorRow.className = "grid-color-row";
-    colorRow.appendChild(color);
-    colorRow.appendChild(hex);
-    f.appendChild(colorRow);
-    function applyColor(v) {
-      let parsed = parseGridHex(v);
-      if (!parsed) {
-        hex.setAttribute("aria-invalid", "true");
-        return false;
-      }
-      cfg.gridHex[i] = parsed;
-      color.value = parsed;
-      hex.value = parsed;
-      hex.setAttribute("aria-invalid", "false");
-      f.style.borderColor = parsed;
-      refreshPreview();
-      return true;
+    comparison.appendChild(f);
+    function refreshRings() {
+      const out = [], keep = 1 - cfg.gridRankFalloff[i];
+      for (let k = 0; k <= Math.min(4, cfg.gridRankRadius[i]); k++) out.push(percentText(cfg.gridRankAlpha[i] * keep ** k));
+      rings.textContent = "Ring opacity: " + out.join(" · ") + (cfg.gridRankRadius[i] > 4 ? " …" : "");
     }
-    color.oninput = () => applyColor(color.value);
-    hex.oninput = () => {
-      let v = parseGridHex(hex.value);
-      if (v) applyColor(v); else hex.setAttribute("aria-invalid", "true");
+    check(f, "Show", () => !!cfg.gridRankEnabled[i], v => cfg.gridRankEnabled[i] = v);
+    const colour = document.createElement("input"), colourLabel = document.createElement("label");
+    colour.type = "color";
+    colour.value = cfg.gridHex[i];
+    colour.setAttribute("aria-label", lengthText(gridSizes[i]) + " colour");
+    colour.oninput = () => {
+      const v = parseGridHex(colour.value);
+      if (!v) return;
+      cfg.gridHex[i] = v;
+      f.style.borderColor = v;
     };
-    hex.onchange = () => {
-      if (!applyColor(hex.value)) {
-        hex.value = cfg.gridHex[i];
-        hex.setAttribute("aria-invalid", "false");
-      }
-    };
-    hex.onkeydown = e => {
-      if (e.key === "Enter") {
-        hex.onchange();
-        hex.blur();
-      }
-    };
-    function gridGroup(title, kind) {
-      let section = document.createElement("details");
-      section.open = kind === "grid-appearance" || kind === "grid-time";
-      section.className = "grid-control-group " + kind;
-      let heading = document.createElement("summary");
-      heading.className = "grid-group-heading";
-      heading.textContent = title;
-      section.appendChild(heading);
-      f.appendChild(section);
-      return section;
-    }
-    const unit = gridSizes[i], controlsRefresh = [];
-    function rangeText(v) {
-      return v + " cells · " + formatDistance(v * unit);
-    }
-    function gridControl(parent, key, title, min, max, step, format) {
-      let c = copyControl(parent, range(parent, title, min, max, step, () => cfg[key][i], v => {
-        cfg[key][i] = v;
-        refreshGridCard();
-      }, format), key, i);
-      controlsRefresh.push(c.refresh);
-      return c;
-    }
-    function exactTime(parent,key,title){
-      const label=document.createElement("label"),n=document.createElement("input"),slider=document.createElement("input");
-      label.textContent=title;
-      n.type="number";n.min=0;n.max=GRID_TIME_MAX;n.step="any";n.inputMode="decimal";n.setAttribute("aria-label",title+" exact number");
-      slider.type="range";slider.min=0;slider.max=GRID_TIME_STOPS.length-1;slider.step=1;slider.setAttribute("aria-label",title+" slider");slider.title="Smart time steps: 0 seconds to 1 hour";
-      parent.append(label,n,slider);
-      function refresh(){const v=cfg[key][i];n.value=String(v);slider.value=gridTimeStopIndex(v);slider.setAttribute("aria-valuetext",v+" seconds");}
-      function apply(v){if(Number.isFinite(v)&&v>=0){v=normalizeGridTime(v);cfg[key][i]=v;if(key==="gridTimeFullFast")cfg.gridTimeFullSlow[i]=Math.max(cfg.gridTimeFullSlow[i],v);else cfg.gridTimeFullFast[i]=Math.min(cfg.gridTimeFullFast[i],v);}refreshGridCard();}
-      n.onchange=()=>apply(n.value.trim()===""?NaN:Number(n.value));
-      n.onkeydown=e=>{if(e.key==="Enter"){n.onchange();n.blur();}};
-      slider.oninput=()=>apply(GRID_TIME_STOPS[Number(slider.value)]);
-      copyControl(parent,{refresh},key,i);controlsRefresh.push(refresh);
-    }
-    function refreshGridCard() {
-      validateGridSettings(cfg, i);
-      for (const fn of controlsRefresh) fn();
-      refreshPreview();
-    }
-    const percent = v => Math.round(v * 100) + "%";
-    const time = gridGroup("Crossing time · airborne", "grid-time");
-    small(time,"Crossing time in seconds, from 0 to 3600 (1 hour). Smart slider steps become larger at longer times. Type an exact value if needed. Opacity blends smoothly between endpoints.");
-    exactTime(time,"gridTimeFullFast","Min crossing time (s)");
-    exactTime(time,"gridTimeFullSlow","Max crossing time (s)");
-    gridControl(time,"gridOpacityAbove","Opacity below min crossing time",0,1,.01,percent);
-    gridControl(time,"gridOpacityMax","Opacity at min crossing time",0,1,.01,percent);
-    gridControl(time,"gridOpacityMin","Opacity at max crossing time",0,1,.01,percent);
-    gridControl(time,"gridOpacityBelow","Opacity above max crossing time",0,1,.01,percent);
-    const air = gridGroup("Airborne distance", "grid-air");
-    gridControl(air, "gridRangeMin", "Radius at max crossing time", 1, 100, 1, rangeText);
-    gridControl(air, "ranges", "Radius at min crossing time", 1, 100, 1, rangeText);
-    const ground = gridGroup("Ground surface", "grid-ground");
-    check(ground, "Enable ground lines and labels", () => cfg.gridGroundEnabled[i], v => cfg.gridGroundEnabled[i] = v);
-    check(ground, "Show ground elevation labels", () => cfg.gridGroundLabelEnabled[i], v => {
-      cfg.gridGroundLabelEnabled[i] = v;
-      for (const b of [ groundGridBuffers, zoomGroundBuffers ]) b[i].key = "";
-    });
-    select(ground, "Visibility rule", [ [ "distance", "Distance only" ], [ "time", "Crossing time only" ], [ "combined", "Distance + crossing time" ] ], () => cfg.gridGroundMode[i], v => cfg.gridGroundMode[i] = v);
-    gridControl(ground, "gridGroundOpacity", "Ground opacity", 0, 1, .01, percent);
-    gridControl(ground, "gridGroundNear", "Full opacity distance", 0, 100, .5, rangeText);
-    gridControl(ground, "gridGroundFar", "Maximum visibility distance", .5, 100, .5, rangeText);
-    small(ground, "Ground distance uses straight-line player-to-surface distance.");
-    const optical = gridGroup("Optical zoom detail", "grid-optical");
-    check(optical, "Reveal distant airborne grid", () => cfg.gridOpticalAir[i], v => cfg.gridOpticalAir[i] = v);
-    check(optical, "Reveal distant ground grid", () => cfg.gridOpticalGround[i], v => cfg.gridOpticalGround[i] = v);
-    check(optical, "Allow zoom to override crossing-time visibility", () => cfg.gridOpticalOverride[i], v => cfg.gridOpticalOverride[i] = v);
-    gridControl(optical, "gridOpticalMinPx", "Minimum projected spacing", 1, 100, 1, v => v + " px");
-    gridControl(optical, "gridOpticalFullPx", "Full visibility spacing", 1, 200, 1, v => v + " px");
-    gridControl(optical, "gridOpticalMaxPx", "Coarse detail cutoff", 20, 1e3, 5, v => v + " px");
-    let preview = document.createElement("div"), fill = document.createElement("div");
-    preview.className = "grid-preview";
-    preview.appendChild(fill);
-    f.appendChild(preview);
-    small(f, "Below min → min crossing time → max crossing time → above max");
-    function refreshPreview() {
-      const [ r, g, b ] = cfg.gridHex[i].slice(1).match(/../g).map(x => parseInt(x, 16)), color = v => "rgba(" + [ r, g, b, v ].join(",") + ")";
-      fill.style.background = "linear-gradient(90deg," + color(cfg.gridOpacityAbove[i]) + " 0%," + color(cfg.gridOpacityMax[i]) + " 25%," + color(cfg.gridOpacityMin[i]) + " 75%," + color(cfg.gridOpacityBelow[i]) + " 100%)";
-    }
-    gridCardRefresh.push(refreshGridCard);
-    refreshGridCard();
-    if (gridSizes[i] / radius() > Math.PI / 2) small(f, "This resolution is too large for the current planet radius and is not rendered.");
-    let appearance = gridGroup("Line appearance", "grid-appearance");
-    thicknessRange(appearance, () => cfg.widths[i], v => cfg.widths[i] = v);
-    let maxWidthStops = [ ...Array.from({
-      length: 15
-    }, (_, j) => .5 + j * .25), 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 0 ], maxWidthControl;
-    let minWidthControl = range(appearance, "Min grid width (px)", .5, 4, .25, () => cfg.pixels[i], v => {
-      cfg.pixels[i] = v;
-      if (cfg.maxPixels[i] > 0 && cfg.maxPixels[i] < v) cfg.maxPixels[i] = v;
-      maxWidthControl.refresh();
-    }, v => v + " px");
-    function maxWidthIndex() {
-      if (cfg.maxPixels[i] === 0) return maxWidthStops.length - 1;
-      let best = 0;
-      for (let j = 1; j < maxWidthStops.length - 1; j++) if (Math.abs(maxWidthStops[j] - cfg.maxPixels[i]) < Math.abs(maxWidthStops[best] - cfg.maxPixels[i])) best = j;
-      return best;
-    }
-    maxWidthControl = range(appearance, "Max grid width (px)", 0, maxWidthStops.length - 1, 1, maxWidthIndex, v => {
-      cfg.maxPixels[i] = maxWidthStops[v];
-      if (cfg.maxPixels[i] > 0 && cfg.pixels[i] > cfg.maxPixels[i]) cfg.pixels[i] = cfg.maxPixels[i];
-      minWidthControl.refresh();
-    }, () => cfg.maxPixels[i] === 0 ? "Unlimited" : cfg.maxPixels[i] + " px");
-    minWidthControl.i.setAttribute("aria-label", "Min grid width (px)");
-    maxWidthControl.i.setAttribute("aria-label", "Max grid width (px)");
-    small(appearance, "Pixel limits apply to projected grid lines. Maximum can be unlimited.");
+    colourLabel.textContent = "Colour ";
+    colourLabel.appendChild(colour);
+    f.appendChild(colourLabel);
+    range(f, "Radius", 0, 9, 1, () => cfg.gridRankRadius[i], v => {
+      cfg.gridRankRadius[i] = v;
+      refreshRings();
+    }, v => v === 0 ? "your cell only" : v + " · " + (2 * v + 1) + "×" + (2 * v + 1) + "×" + (2 * v + 1));
+    range(f, "Your cell's opacity", 0, 1, .01, () => cfg.gridRankAlpha[i], v => {
+      cfg.gridRankAlpha[i] = v;
+      refreshRings();
+    }, percentText);
+    range(f, "Opacity lost per ring", 0, 1, .05, () => cfg.gridRankFalloff[i], v => {
+      cfg.gridRankFalloff[i] = v;
+      refreshRings();
+    }, percentText);
+    f.appendChild(rings);
+    refreshRings();
+    range(f, "Line width", .5, 12, .5, () => cfg.gridRankWidth[i], v => cfg.gridRankWidth[i] = v, v => v + " px");
+    check(f, "Height labels", () => !!cfg.gridRankLabels[i], v => cfg.gridRankLabels[i] = v);
+    if (gridSizes[i] / radius() > Math.PI / 2) small(f, "Larger than this planet, so it is not drawn.");
   }
   let phy = field("Atmosphere");
   select(phy, "Atmosphere model", [ [ "vacuum", "Vacuum · no aerodynamic forces" ], [ "static", "Constant density" ], [ "atmospheric", "Altitude-dependent density" ] ], () => cfg.terminalMode, v => cfg.terminalMode = v);
