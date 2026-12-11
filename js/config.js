@@ -72,6 +72,7 @@ export const defaults = {
   "planetMass": 59722e20,
   "firstPerson": false,
   "cameraDistance": 6.8,
+  "cameraZoomStep": 0,
   "fov": 90,
   "fovRevision": 1,
   "touchDeadzone": .16,

@@ -132,7 +132,8 @@ const numberLimits = {
   brakeFlare: [ 0, 25 ],
   gravity: [ 0, 1e12 ],
   planetMass: [ 0, 1e32 ],
-  cameraDistance: [ 2, 35 ],
+  cameraDistance: [ 1, 1e12 ],
+  cameraZoomStep: [ -9, 168 ],
   fov: [ 40, 140 ],
   touchDeadzone: [ .05, .35 ],
   touchAxisDeadzone: [ 0, .3 ],
@@ -259,7 +260,7 @@ function normalizeSettings(saved, strict = false) {
       if (typeof v === "string" && (!enums[k] || enums[k].includes(v))) result[k] = v; else invalid(k);
     } else if (typeof v === "number" && Number.isFinite(v)) {
       let q = numberLimits[k] ? clamp(v, ...numberLimits[k]) : v;
-      result[k] = [ "seed", "maxHeight", "planetRadius", "octaves", "coastOctaves", "settingsColumns", "terrainWorkerCount" ].includes(k) ? Math.round(q) : q;
+      result[k] = [ "seed", "maxHeight", "planetRadius", "octaves", "coastOctaves", "settingsColumns", "terrainWorkerCount", "cameraZoomStep" ].includes(k) ? Math.round(q) : q;
     } else invalid(k);
   }
   if (strict && !known) throw Error("No recognized Infinite Descent settings");
@@ -291,6 +292,8 @@ function normalizeSettings(saved, strict = false) {
   if (saved.pilotModelRevision !== 3) result.pilotClassicMesh = false;
   result.pilotModelRevision = 3;
   // Legacy vertical values are not silently reinterpreted as horizontal angles.
+  if (!Object.prototype.hasOwnProperty.call(saved, "cameraZoomStep") && Number.isFinite(saved.cameraDistance)) result.cameraZoomStep = clamp(Math.round(16 * Math.log10(saved.cameraDistance / 6.8)), -9, 168);
+  result.cameraDistance = zoomDistance(result.cameraZoomStep);
   if (saved.fovRevision !== 1) result.fov = 90;
   result.fovRevision = 1;
   if (saved.gravityDefaultRevision !== 1) {
@@ -1645,7 +1648,7 @@ function clearChunks() {
   for (let g of allGridBuffers) g.key = "";
 }
 
-function reset(generateTerrain=true){clearOrbitModes();terrainView=null;clearTrail();
+function reset(generateTerrain=true){clearOrbitModes();terrainView=null;clearTrail();stationZero=null;
   lastTerrainView = null;
   lastTerrainViewAt = 0;
   airAccumulator = 0;
@@ -2682,9 +2685,10 @@ function setWorldCamera(value) {
 }
 
 function cameraClearDistance(pos, B, dir, distance) {
-  let n = Math.max(4, Math.ceil(distance / 1.2)), last = 0;
+  // Dense near the pilot, sparser far out, never more than 96 terrain samples.
+  let n = clamp(Math.ceil(distance / 1.2), 4, 96), last = 0;
   for (let i = 1; i <= n; i++) {
-    let t = distance * i / n, q = chart(add(pos, global(mul(dir, t), B)));
+    let t = distance * (i / n) ** (distance > 115 ? 2 : 1), q = chart(add(pos, global(mul(dir, t), B)));
     if (q[1] < groundHeight(q[0], q[2]) + .45) {
       let lo = last, hi = t;
       for (let j = 0; j < 6; j++) {
@@ -2720,13 +2724,15 @@ function safeChaseEye(pos, B, camera, distance, dt = 0) {
     chaseDistance = distance;
     chaseRangeVelocity = 0;
   }
-  let next = chaseRangeStep(chaseDistance, chaseRangeVelocity, distance, dt);
+  // Ease in log space so a step out from 10 km feels the same as one from 10 m.
+  // The velocity is in log-distance per second.
+  let next = chaseRangeStep(Math.log(Math.max(.025, chaseDistance)), chaseRangeVelocity, Math.log(Math.max(.025, distance)), dt);
   // Probe the actual camera path, not just the desired distance: inward user
   // adjustments must not teleport the camera. Only collision may shorten instantly.
-  let requested = clamp(next.distance, .025, 35), room = cameraClearDistance(pos, B, back, requested + .06), allowed = Math.max(.025, room - .06);
+  let requested = clamp(Math.exp(next.distance), .025, zoomDistance(ZOOM_MAX_STEP)), room = cameraClearDistance(pos, B, back, requested + .06), allowed = Math.max(.025, room - .06);
   chaseDistance = Math.min(requested, allowed);
   chaseRangeVelocity = chaseDistance < requested - 1e-7 ? Math.min(0, next.velocity) : next.velocity;
-  if (chaseDistance <= .025 && chaseRangeVelocity < 0 || chaseDistance >= 35 && chaseRangeVelocity > 0) chaseRangeVelocity = 0;
+  if (chaseDistance <= .025 && chaseRangeVelocity < 0) chaseRangeVelocity = 0;
   return mul(back, chaseDistance);
 }
 
@@ -5939,59 +5945,56 @@ const ribbonDerivatives = !!gl.getExtension("OES_standard_derivatives");
 
 const ribbonVS = "precision " + precision + " float;attribute vec3 center;attribute vec3 side;attribute float across;attribute float dist;attribute float station;attribute float age;attribute float face;uniform mat4 rot;uniform mat4 proj;uniform vec2 viewport;uniform vec3 tileRel;uniform float minPx;varying float vAcross;varying float vDist;varying float vStation;varying float vAge;varying float vFace;varying float vEye;void main(){vec3 c=center+tileRel;vec4 vc=rot*vec4(c,1.),ve=rot*vec4(c+side,1.);float k=1.;if(vc.z<-.1&&ve.z<-.1){vec4 pc=proj*vc,pe=proj*ve;float px=length((pe.xy/pe.w-pc.xy/pc.w)*viewport*.5);if(px>1e-4&&px<minPx)k=minPx/px;}vec4 v=rot*vec4(c+side*across*k,1.);vAcross=across;vDist=dist;vStation=station;vAge=age;vFace=face;vEye=-v.z;gl_Position=proj*v;}";
 
-const ribbonFS = (ribbonDerivatives ? "#extension GL_OES_standard_derivatives : enable\n#define RIBBON_DERIV 1\n" : "") + `precision ${precision} float;uniform vec3 palette[8];uniform float rankVis[8];uniform float rankStep[8];uniform float rankOff[8];uniform float kind;uniform float time;uniform float opacity;uniform float hitDist;uniform float endDist;uniform float maxAge;uniform float halfWidth;varying float vAcross;varying float vDist;varying float vStation;varying float vAge;varying float vFace;varying float vEye;
+// Slabs: each slab of the finest readable size is centred on its mark (1 m,
+// 2 m, 3 m ...), darker toward its seams and brightest at the mark, with a
+// thin carved line exactly on it. A slab takes the colour of the largest size
+// its mark is a multiple of (every 10th 1 m slab is green, every 100th blue
+// ...). When a size streams past too fast it hands over to the next size up.
+const ribbonFS = (ribbonDerivatives ? "#extension GL_OES_standard_derivatives : enable\n#define RIBBON_DERIV 1\n" : "") + `precision ${precision} float;uniform vec3 palette[8];uniform float rankVis[8];uniform float rankStep[8];uniform float rankOff[8];uniform float rankIdx[8];uniform float kind;uniform float time;uniform float opacity;uniform float hitDist;uniform float endDist;uniform float maxAge;uniform float halfWidth;varying float vAcross;varying float vDist;varying float vStation;varying float vAge;varying float vFace;varying float vEye;
 vec2 rHash2(vec2 p){p=vec2(dot(p,vec2(127.1,311.7)),dot(p,vec2(269.5,183.3)));return fract(sin(p)*43758.5453);}
+vec3 tierColor(float idx){vec3 c=palette[0];for(int k=1;k<8;k++)if(float(k)<=idx+.5)c=palette[k];return c;}
 void main(){
- float a=abs(vAcross);
- vec3 fill=palette[7],lines=vec3(0.);float parity=0.,lineA=0.;
- // Coarse to fine: finer visible sizes take over the tint and the tile pattern.
+ float a=abs(vAcross),rem=1.,shade=0.,mark=0.;vec3 col=vec3(0.);
  for(int j=0;j<8;j++){
-  float vis=rankVis[7-j];
-  if(vis<.01)continue;
-  float x=vStation/rankStep[7-j]+rankOff[7-j];
-  fill=mix(fill,palette[7-j],vis);
-  parity=mix(parity,mod(floor(x),2.),vis);
-  float f=abs(fract(x+.5)-.5);
+  float wgt=rankVis[j]*rem;rem*=1.-rankVis[j];
+  if(wgt<.002)continue;
+  float x=vStation/rankStep[j]+rankOff[j],n=floor(x+.5),c=x-n,N=n+rankIdx[j],tier=float(j),p=10.;
+  for(int k=1;k<8;k++){if(j+k<=7&&abs(mod(N,p))<.5)tier=float(j+k);p*=10.;}
+  float tri=1.-2.*abs(c),s=mix(.32,1.,tri*tri);
   #ifdef RIBBON_DERIV
-  float fw=max(fwidth(x),1e-6),w=1.2+float(7-j)*.35;
-  float l=(1.-smoothstep(fw*w,fw*(w+1.4),f))*(1.-smoothstep(.12,.35,fw));
+  float fw=max(fwidth(x),1e-6),line=(1.-smoothstep(fw*.7,fw*1.8,abs(c)))*(1.-smoothstep(.15,.4,fw));
   #else
-  float l=1.-smoothstep(.015,.03,f);
+  float line=1.-smoothstep(.01,.025,abs(c));
   #endif
-  l*=vis;
-  lines=mix(lines,palette[7-j],l);lineA=max(lineA,l);
+  col+=wgt*tierColor(tier)*(s+.6*line);shade+=wgt*s;mark+=wgt*line;
  }
- float rim=vFace>.5?1.:smoothstep(.78,.97,a);
- vec3 col=mix(fill*1.05,vec3(1.),.22*rim);
- col=mix(col,lines*1.15+.08,lineA);
- float glass=.08+.09*parity+.55*rim+.85*lineA;
+ float rim=vFace>.5?.8:smoothstep(.8,.97,a);
+ col=mix(col,col*1.25+.18,rim);
+ float glass=.2+.32*shade+.45*rim+.55*mark;
  float alpha;
  if(kind<.5){
-  glass+=.04*sin(vStation*.35-time*4.);
   alpha=opacity*glass*smoothstep(.8,3.5,vDist)*(1.-smoothstep(endDist*.9,endDist,vDist))*smoothstep(.4,2.5,vEye);
   if(hitDist>0.&&vDist>hitDist-max(8.,hitDist*.04)){col=vec3(1.,.16,.1);alpha=max(alpha,opacity*(.55+.35*sin(time*12.)));}
  }else{
   float u=clamp(vAge/max(maxAge,.001),0.,1.);
-  // Shards: Voronoi cells about a third of the ribbon wide, in metres on the slab.
-  vec2 q=vec2(vStation,vAcross*halfWidth)/max(.15,halfWidth*.7),cell=floor(q),fr=fract(q);
+  vec2 q=vec2(vStation,vAcross*halfWidth)/max(.15,halfWidth*.6),cell=floor(q),fr=fract(q);
   float f1=9.,f2=9.;vec2 id=vec2(0.);
   for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){vec2 o=vec2(float(x),float(y)),pt=o+rHash2(cell+o);float d=length(pt-fr);if(d<f1){f2=f1;f1=d;id=cell+o;}else if(d<f2)f2=d;}
-  float drop=rHash2(id+17.).x;
-  if(drop<smoothstep(.2,1.,u))discard;
-  float crack=(1.-smoothstep(0.,.07,f2-f1))*smoothstep(0.,.25,u);
+  if(rHash2(id+17.).x<smoothstep(.15,1.,u))discard;
+  float crack=(1.-smoothstep(0.,.07,f2-f1))*smoothstep(0.,.18,u);
   col=mix(col,vec3(dot(col,vec3(.333))),.35*u);
-  col=mix(col,vec3(1.),crack*.65);
-  alpha=opacity*(glass*pow(1.-u,1.3)+crack*.55*(1.-u))*smoothstep(.6,3.,vDist)*smoothstep(4.,16.,vEye);
+  col=mix(col,vec3(1.),crack*.7);
+  alpha=opacity*(glass*pow(1.-u,1.2)+crack*.6*(1.-u))*smoothstep(.6,3.,vDist)*smoothstep(4.,16.,vEye);
  }
  if(alpha<.003)discard;
  gl_FragColor=vec4(col,clamp(alpha,0.,1.));
 }`;
 
-const rp = locations(makeProgram(ribbonVS, ribbonFS), [ "center", "side", "across", "dist", "station", "age", "face" ], [ "rot", "proj", "viewport", "tileRel", "minPx", "palette[0]", "rankVis[0]", "rankStep[0]", "rankOff[0]", "kind", "time", "opacity", "hitDist", "endDist", "maxAge", "halfWidth" ]);
+const rp = locations(makeProgram(ribbonVS, ribbonFS), [ "center", "side", "across", "dist", "station", "age", "face" ], [ "rot", "proj", "viewport", "tileRel", "minPx", "palette[0]", "rankVis[0]", "rankStep[0]", "rankOff[0]", "rankIdx[0]", "kind", "time", "opacity", "hitDist", "endDist", "maxAge", "halfWidth" ]);
 
 const ribbonBuffer = gl.createBuffer();
 
-var trail = [];
+var trail = [], stationZero = null;
 
 function clearTrail() {
   trail = [];
@@ -6004,11 +6007,17 @@ function wingRight(p) {
 // Sample where you have been, with the path station (cumulative distance) at
 // that moment, so the tiles stay fixed to the world behind you.
 function recordTrail(p) {
+  if (!p || p.grounded) stationZero = null;
   if (!launched || crashed || !p || p.grounded) return;
+  // Distance 0 is where you left the ground.
+  if (stationZero === null) {
+    stationZero = p.distance || 0;
+    clearTrail();
+  }
   const now = p.flightTime || 0, pos = world([ p.x, p.y, p.z ]), last = trail.at(-1);
   if (last && now < last.t) clearTrail();
   const latest = trail.at(-1);
-  if (!latest || Math.hypot(...sub(pos, latest.p)) >= Math.max(.5, (p.speed || 0) / 30)) trail.push({ p: pos, r: wingRight(p), t: now, s: p.distance || 0 });
+  if (!latest || Math.hypot(...sub(pos, latest.p)) >= Math.max(.5, (p.speed || 0) / 30)) trail.push({ p: pos, r: wingRight(p), t: now, s: (p.distance || 0) - stationZero });
   const oldest = now - cfg.trailSeconds;
   let drop = 0;
   while (drop < trail.length - 2 && trail[drop].t < oldest) drop++;
@@ -6068,8 +6077,9 @@ function drawRibbon(data, kind, opacity, minPx, extra) {
 
 function drawPrediction(p, eye, rot, proj, w, h) {
   recordTrail(p);
-  const origin = world([ p.x, p.y, p.z ]), dpr = w / Math.max(1, canvas.clientWidth), half = cfg.ribbonWidth * .5, scale = cfg.pilotScale / 1.8, drop = .45 * scale, thick = Math.max(.05, cfg.ribbonWidth * .1);
-  const here = p.distance || 0, stationBase = Math.floor(here / 1e4) * 1e4;
+  // A 10-inch (25.4 cm) glass slab hanging just below you.
+  const origin = world([ p.x, p.y, p.z ]), dpr = w / Math.max(1, canvas.clientWidth), half = cfg.ribbonWidth * .5, scale = cfg.pilotScale / 1.8, drop = .45 * scale, thick = .254;
+  const here = Math.max(0, (p.distance || 0) - (stationZero ?? (p.distance || 0))), stationBase = Math.floor(here / 1e4) * 1e4;
   let behind = [], ahead = [], hitDist = 0, endDist = 0;
   if (cfg.trail && trail.length > 1) {
     const now = p.flightTime || 0, samples = [ { p: origin, r: wingRight(p), d: 0, s: here, age: 0 } ];
@@ -6111,11 +6121,13 @@ function drawPrediction(p, eye, rot, proj, w, h) {
   gl.uniform1fv(rp.u["rankVis[0]"], gridSizes.map((_, i) => gridSizes[i] / radius() <= Math.PI / 2 ? rankSpeedFade(i, p.speed) : 0));
   gl.uniform1fv(rp.u["rankStep[0]"], gridSizes);
   gl.uniform1fv(rp.u["rankOff[0]"], gridSizes.map(step => stationBase / step - Math.floor(stationBase / step)));
+  // Whole-slab index of the base, kept below 1e7 so it stays exact on the GPU.
+  gl.uniform1fv(rp.u["rankIdx[0]"], gridSizes.map(step => Math.floor(stationBase / step) % 1e7));
   gl.uniform1f(rp.u.halfWidth, half);
   gl.uniform1f(rp.u.time, (performance.now() / 1e3) % 1e4);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   drawRibbon(behind, 1, cfg.trailOpacity, 3 * dpr, { maxAge: cfg.trailSeconds });
-  drawRibbon(ahead, 0, cfg.predictionOpacity, 4 * dpr, { hitDist: hitDist, endDist: endDist });
+  drawRibbon(ahead, 0, cfg.predictionOpacity, 6 * dpr, { hitDist: hitDist, endDist: endDist });
   gl.depthMask(true);
   gl.disable(gl.BLEND);
   gl.useProgram(prog);
@@ -7396,7 +7408,10 @@ function buildSettings() {
   small(quality, "Green valleys, climate-aware forests, exposed rock, alpine snow and stable 512px mipmapped materials. High and Ultra increase mesh subdivisions and distance coverage; the performance readout shows rendered triangles and trees. Nearby trees are deterministic visual geometry; distant forests use terrain colors. Continuous high-resolution heightfield: local mesh refinement is guaranteed before distant terrain receives its polygon budget. Distant meshes filter frequencies too fine for their vertex spacing. Collision always samples full detail. Ridged noise has rounded crests; selected natural high points have walkable asymmetric shelves and optional steep carved headwalls opening into the valley; no raised launch mounds.");
   let controls = field("Camera");
   check(controls, "First-person view", () => cfg.firstPerson, v => cfg.firstPerson = v);
-  range(controls, "Camera distance", 2, 35, .5, () => cfg.cameraDistance, v => cfg.cameraDistance = v, v => v + " m");
+  range(controls, "Camera distance", ZOOM_MIN_STEP, ZOOM_MAX_STEP, 1, () => cfg.cameraZoomStep, v => {
+    cfg.cameraZoomStep = v;
+    cfg.cameraDistance = zoomDistance(v);
+  }, v => lengthText(zoomDistance(v)) + " · step " + v);
   range(controls, "Horizontal field of view", 40, 140, 1, () => cfg.fov, v => cfg.fov = v, v => v + "°");
   check(controls, "Follow velocity in flight (smooth chase camera)", () => cfg.velocityCamera, v => {
     cfg.velocityCamera = v;
@@ -7934,13 +7949,23 @@ document.addEventListener("pointerdown", e => {
   capture: true,
   passive: true
 });
-// Linear range commands; optical FOV and the C-key zoom remain separate.
+// Chase distance is a whole-number zoom step: 16 steps per factor of ten,
+// 6.8 m at step 0, from about 1.9 m out to about 2e11 m. Every notch is the
+// same ratio, so zooming feels even and speeds up in metres the farther out
+// you are, and stepping back in always lands on exactly the same distances.
+const ZOOM_MIN_STEP = -9, ZOOM_MAX_STEP = 168, ZOOM_STEPS_PER_DECADE = 16;
 
-function changeCameraDistance(metres, save = true) {
-  if (cfg.firstPerson || !Number.isFinite(metres)) return;
-  let next = clamp(cfg.cameraDistance + metres, 2, 35);
-  if (next === cfg.cameraDistance) return;
-  cfg.cameraDistance = next;
+function zoomDistance(step) {
+  // Literal numbers: settings are normalised before the constants above exist.
+  return 6.8 * Math.pow(10, step / 16);
+}
+
+function changeCameraZoom(steps, save = true) {
+  if (cfg.firstPerson || !Number.isFinite(steps) || !steps) return;
+  const next = clamp(Math.round((cfg.cameraZoomStep | 0) + steps), ZOOM_MIN_STEP, ZOOM_MAX_STEP);
+  if (next === cfg.cameraZoomStep) return;
+  cfg.cameraZoomStep = next;
+  cfg.cameraDistance = zoomDistance(next);
   if (save) saveSettings();
 }
 
@@ -7968,14 +7993,14 @@ function wheelNotches(delta, mode) {
 canvas.addEventListener("wheel", e => {
   if (settingsOpen || cfg.firstPerson) return;
   e.preventDefault();
-  changeCameraDistance(wheelNotches(e.deltaY, e.deltaMode) * .5);
+  changeCameraZoom(wheelNotches(e.deltaY, e.deltaMode));
 }, {
   passive: false
 });
 
 const cameraTouches = new Map();
 
-let cameraPinchSpan = null, cameraPinchDirty = false;
+let cameraPinchSpan = null, cameraPinchDirty = false, pinchSteps = 0;
 
 function pinchSpan() {
   if (cameraTouches.size !== 2) return null;
@@ -8010,10 +8035,14 @@ function cameraTouchMove(e) {
   cameraTouches.set(e.pointerId, [ e.clientX, e.clientY ]);
   let span = pinchSpan();
   if (span !== null && cameraPinchSpan !== null) {
-    // Spread: catch up. Pinch: brake away. Fixed metres per screen fraction.
-    let metres = (cameraPinchSpan - span) * 12 / Math.max(160, Math.min(canvas.clientWidth, canvas.clientHeight)), old = cfg.cameraDistance;
-    changeCameraDistance(metres, false);
-    cameraPinchDirty ||= old !== cfg.cameraDistance;
+    // Pinch in: zoom out. Spread: zoom in. One step per 6% change in finger span.
+    pinchSteps += Math.log(cameraPinchSpan / Math.max(1, span)) / Math.log(1.06);
+    const whole = Math.trunc(pinchSteps), old = cfg.cameraZoomStep;
+    if (whole) {
+      pinchSteps -= whole;
+      changeCameraZoom(whole, false);
+      cameraPinchDirty ||= old !== cfg.cameraZoomStep;
+    }
   }
   cameraPinchSpan = span;
 }
