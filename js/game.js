@@ -770,6 +770,19 @@ const vs = `precision ${precision} float;attribute vec3 p;attribute vec3 n;attri
 const fs = `${gridPaintAvailable ? "#extension GL_OES_standard_derivatives : enable\n" : ""}precision ${precision} float;varying vec3 col;varying vec3 world;varying vec3 normal;varying vec3 surfacePos;varying vec3 surfaceNormal;varying float d;varying float forestCoverage;uniform vec3 eye;uniform float fogOn;uniform float fogDistance;uniform float material;uniform float textureStrength;uniform sampler2D surfaceTex;
 ${atmosphereGLSL}
 ${gridPaintGLSL}
+// Impact bullseye, painted by distance on the rendered surface so it lies on
+// whatever face you would hit. impactInfo: outer radius (m), on, pulse phase, urgency.
+uniform vec3 impactPos;uniform vec4 impactInfo;
+float impactRing(float d,float r,float w){return 1.-smoothstep(w*.5,w,abs(d-r));}
+vec3 paintImpact(vec3 lit){
+ float d=length(world-impactPos)/max(impactInfo.x,.01);
+ if(d>1.6)return lit;
+ float pulse=fract(impactInfo.z),a=max(max(impactRing(d,1.,.07),impactRing(d,.62,.06)),impactRing(d,.3,.06));
+ a=max(a,1.-smoothstep(.08,.12,d));
+ a=max(a,impactRing(d,pulse*1.5,.09)*(1.-pulse));
+ a*=.55+.45*impactInfo.w;
+ return mix(lit,mix(vec3(1.,.2,.12),vec3(1.,.75,.55),1.-smoothstep(0.,.12,d)),clamp(a,0.,1.));
+}
 vec4 terrainTex(vec3 q,vec3 w,float scale){q/=scale;return texture2D(surfaceTex,q.zy)*w.x+texture2D(surfaceTex,q.xz)*w.y+texture2D(surfaceTex,q.xy)*w.z;}
 void main(){vec3 N=normalize(normal),sun=vec3(0.,1.,0.);vec3 albedo=col;float detail=1.;
 if(material>.5&&textureStrength>.001){vec3 w=pow(abs(normalize(surfaceNormal)),vec3(5.));w/=max(.001,w.x+w.y+w.z);
@@ -784,6 +797,7 @@ if(d<4000.){vec4 nearTex=terrainTex(surfacePos,w,16.);float nearFade=1.-smoothst
 detail=clamp(1.+detail*textureStrength*(1.-water*.95),.32,1.65);albedo*=detail;}
 float light=.34+.66*max(0.,dot(N,sun));vec3 lit=albedo*light+albedo*vec3(.035,.055,.075)*max(0.,N.y);
 ${gridPaintAvailable ? "if(gridPaintOn>.5)lit=paintGrid(lit);" : ""}
+if(impactInfo.y>.5)lit=paintImpact(lit);
 if(fogOn>.5&&d>.01){vec3 ray=normalize(world-eye);float column=atmosphereColumn(ray,d/max(1.,fogDistance));vec3 extinction=exp(-column*vec3(.095,.20,.42));lit=lit*extinction+scatterDepth(column,ray,sun)*.78;}gl_FragColor=vec4(clamp(lit,0.,1.),1.);}`;
 
 function shader(type, src) {
@@ -840,7 +854,23 @@ const loc = {
 };
 
 const gridPaintLoc = Object.fromEntries([ "gridPaintOn", "gridFrame", "gridEyeA", "gridGeo", "gridN0", "gridN1", "gridN2", "gridN3", "gridN4" ].map(k => [ k, gl.getUniformLocation(prog, k) ]));
-let gridPaintActive = false;
+let gridPaintActive = false, impactState = null;
+const impactLoc = { pos: gl.getUniformLocation(prog, "impactPos"), info: gl.getUniformLocation(prog, "impactInfo") };
+
+// The bullseye radius grows with distance so it stays readable from afar.
+function impactRadius(dist) {
+  return clamp(dist * .03, 4, 5e3);
+}
+function bindImpactPaint(we, B) {
+  const on = !!(impactState && cfg.prediction && active);
+  if (!on) {
+    gl.uniform4f(impactLoc.info, 0, 0, 0, 0);
+    return;
+  }
+  const t = performance.now() / 1e3, rate = .8 + 4 / (impactState.tti + .6);
+  gl.uniform3fv(impactLoc.pos, local(sub(impactState.pos, we), B));
+  gl.uniform4f(impactLoc.info, impactRadius(impactState.dist), 1, t * rate % 1, clamp(1.4 - impactState.tti / 8, .3, 1));
+}
 
 function setGridPaint(on) {
   if (gridPaintAvailable) gl.uniform1f(gridPaintLoc.gridPaintOn, on && gridPaintActive ? 1 : 0);
@@ -6067,7 +6097,7 @@ const ribbonVS = "precision " + precision + " float;attribute vec3 center;attrib
 // thin carved line exactly on it. A slab takes the colour of the largest size
 // its mark is a multiple of (every 10th 1 m slab is green, every 100th blue
 // ...). When a size streams past too fast it hands over to the next size up.
-const ribbonFS = (ribbonDerivatives ? "#extension GL_OES_standard_derivatives : enable\n#define RIBBON_DERIV 1\n" : "") + `precision ${precision} float;uniform vec3 palette[8];uniform float rankVis[8];uniform float rankStep[8];uniform float rankOff[8];uniform float rankIdx[8];uniform float kind;uniform float time;uniform float opacity;uniform float hitDist;uniform float endDist;uniform float maxAge;uniform float halfWidth;varying float vAcross;varying float vDist;varying float vStation;varying float vAge;varying float vFace;varying float vEye;varying vec3 vBary;
+const ribbonFS = (ribbonDerivatives ? "#extension GL_OES_standard_derivatives : enable\n#define RIBBON_DERIV 1\n" : "") + `precision ${precision} float;uniform vec3 palette[8];uniform float rankVis[8];uniform float rankStep[8];uniform float rankOff[8];uniform float rankIdx[8];uniform float kind;uniform float time;uniform float opacity;uniform float hitDist;uniform float endDist;uniform float maxAge;uniform float halfWidth;uniform float warnDist;uniform float pulseRate;varying float vAcross;varying float vDist;varying float vStation;varying float vAge;varying float vFace;varying float vEye;varying vec3 vBary;
 vec2 rHash2(vec2 p){p=vec2(dot(p,vec2(127.1,311.7)),dot(p,vec2(269.5,183.3)));return fract(sin(p)*43758.5453);}
 vec3 tierColor(float idx){vec3 c=palette[0];for(int k=1;k<8;k++)if(float(k)<=idx+.5)c=palette[k];return c;}
 void main(){
@@ -6091,7 +6121,12 @@ void main(){
  float alpha;
  if(kind<.5){
   alpha=opacity*glass*smoothstep(.8,3.5,vDist)*(1.-smoothstep(endDist*.9,endDist,vDist))*smoothstep(.4,2.5,vEye);
-  if(hitDist>0.&&vDist>hitDist-max(8.,hitDist*.04)){col=vec3(1.,.16,.1);alpha=max(alpha,opacity*(.55+.35*sin(time*12.)));}
+  if(hitDist>0.){
+   float w=smoothstep(hitDist-warnDist,hitDist,vDist);
+   vec3 warm=mix(vec3(1.,.62,.18),vec3(1.,.14,.1),smoothstep(.45,1.,w));
+   col=mix(col,warm,smoothstep(0.,.35,w)*.9);
+   alpha=max(alpha,opacity*w*(.45+.3*sin(time*pulseRate)));
+  }
  }else{
   // Solid for the first third of its life, cracking along shard edges in
   // the middle third, then (in the vertex shader) drifting apart and falling
@@ -6111,7 +6146,7 @@ void main(){
  gl_FragColor=vec4(col,clamp(alpha,0.,1.));
 }`;
 
-const rp = locations(makeProgram(ribbonVS, ribbonFS), [ "center", "side", "across", "dist", "station", "age", "face", "bary", "shard", "shardPos" ], [ "rot", "proj", "viewport", "tileRel", "minPx", "down", "palette[0]", "rankVis[0]", "rankStep[0]", "rankOff[0]", "rankIdx[0]", "kind", "time", "opacity", "hitDist", "endDist", "maxAge", "halfWidth" ]);
+const rp = locations(makeProgram(ribbonVS, ribbonFS), [ "center", "side", "across", "dist", "station", "age", "face", "bary", "shard", "shardPos" ], [ "rot", "proj", "viewport", "tileRel", "minPx", "down", "palette[0]", "rankVis[0]", "rankStep[0]", "rankOff[0]", "rankIdx[0]", "kind", "time", "opacity", "hitDist", "endDist", "maxAge", "halfWidth", "warnDist", "pulseRate" ]);
 
 const ribbonBuffer = gl.createBuffer();
 
@@ -6240,6 +6275,8 @@ function drawPrediction(p, eye, rot, proj, w, h) {
   const origin = world([ p.x, p.y, p.z ]), dpr = w / Math.max(1, canvas.clientWidth), half = cfg.ribbonWidth * .5, scale = cfg.pilotScale / 1.8, drop = .45 * scale, thick = .254;
   const here = Math.max(0, (p.distance || 0) - (stationZero ?? (p.distance || 0))), stationBase = Math.floor(here / 1e4) * 1e4;
   let behind = [], ahead = [], hitDist = 0, endDist = 0;
+  if (!cfg.prediction || !prediction.hit) impactState = null;
+  if (impactTag) impactTag.hidden = true;
   if (cfg.trail && trail.length > 1) {
     const now = p.flightTime || 0, samples = [ { p: origin, r: wingRight(p), d: 0, s: here, age: 0 } ];
     let d = Math.hypot(...sub(origin, trail.at(-1).p));
@@ -6250,7 +6287,7 @@ function drawPrediction(p, eye, rot, proj, w, h) {
     behind = trailShards(thinSamples(samples, 600), origin, stationBase, half, drop);
   }
   if (cfg.prediction && prediction.points.length > 1) {
-    const segments = prediction.tapeSegments || tapeSegments(prediction.points, prediction.times), passed = predictionProgress(segments, p, origin).station;
+    const segments = prediction.tapeSegments || tapeSegments(prediction.points, prediction.times), progress = predictionProgress(segments, p, origin), passed = progress.station;
     let points = clippedTape(segments, passed);
     if (points.length > 1) {
       points[0] = origin;
@@ -6262,6 +6299,8 @@ function drawPrediction(p, eye, rot, proj, w, h) {
       }
       endDist = d;
       if (prediction.hit) hitDist = d;
+      // Time to impact from the forecast itself (as the HUD shows), not distance / current speed.
+      impactState = prediction.hit ? { pos: points.at(-1), dist: d, tti: Math.max(0, prediction.seconds - progress.time) } : null;
       ahead = ribbonSlab(thinSamples(samples, 1200), origin, stationBase, half, drop, thick);
     }
   }
@@ -6283,6 +6322,9 @@ function drawPrediction(p, eye, rot, proj, w, h) {
   // Whole-slab index of the base, kept below 1e7 so it stays exact on the GPU.
   gl.uniform1fv(rp.u["rankIdx[0]"], gridSizes.map(step => Math.floor(stationBase / step) % 1e7));
   gl.uniform1f(rp.u.halfWidth, half);
+  // Glass warms over the last 3 seconds before impact; pulsing quickens as it nears.
+  gl.uniform1f(rp.u.warnDist, impactState ? Math.min(impactState.dist, Math.max(15, (p.speed || 0) * 3)) : 0);
+  gl.uniform1f(rp.u.pulseRate, impactState ? 5 + 25 / (impactState.tti + .6) : 8);
   gl.uniform3fv(rp.u.down, mul(norm(origin), -1));
   gl.uniform1f(rp.u.time, (performance.now() / 1e3) % 1e4);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -6290,9 +6332,71 @@ function drawPrediction(p, eye, rot, proj, w, h) {
   // as perspective; only a 1.5 px floor keeps far glass from flickering out.
   drawRibbon(behind, 1, cfg.trailOpacity, 1.5 * dpr, { maxAge: cfg.trailSeconds });
   drawRibbon(ahead, 0, cfg.predictionOpacity, 1.5 * dpr, { hitDist: hitDist, endDist: endDist });
+  drawImpactBeam(eye, rot, proj, w, h);
   gl.depthMask(true);
   gl.disable(gl.BLEND);
   gl.useProgram(prog);
+}
+
+// A thin red beam straight up from the impact point (visible over ridges) and
+// an on-screen tag at its top counting down the seconds and distance.
+const impactBeamBuffer = gl.createBuffer();
+let impactTag = null;
+
+function drawImpactBeam(eye, rot, proj, w, h) {
+  if (!impactTag) {
+    impactTag = document.createElement("div");
+    impactTag.className = "impactTag";
+    impactTag.setAttribute("aria-hidden", "true");
+    $("hud").appendChild(impactTag);
+  }
+  impactTag.hidden = !impactState;
+  if (!impactState) return;
+  const up = norm(impactState.pos), height = clamp(impactState.dist * .35, 60, 3e4), top = add(impactState.pos, mul(up, height));
+  const t = performance.now() / 1e3, pulse = .65 + .35 * Math.sin(t * (5 + 25 / (impactState.tti + .6)));
+  const dpr = w / Math.max(1, canvas.clientWidth), rel = [ 0, 0, 0 ], tip = sub(top, impactState.pos);
+  const data = gridInstancing ? [ ...rel, ...tip, 0, 0, 1 ] : corners.flatMap(k => [ ...rel, ...tip, ...k, 0, 0, 1 ]);
+  gl.useProgram(np.pr);
+  if (logDepth) gl.uniform1f(np.u.logFar, depthFactor);
+  gl.uniformMatrix4fv(np.u.rot, false, rot);
+  gl.uniformMatrix4fv(np.u.proj, false, proj);
+  gl.uniform2f(np.u.viewport, w, h);
+  gl.uniform1f(np.u.thickness, height * .006);
+  gl.uniform1f(np.u.minPixel, 3 * dpr);
+  gl.uniform1f(np.u.maxPixel, 7 * dpr);
+  gl.uniform3fv(np.u.tileRel, sub(impactState.pos, eye));
+  gl.uniform1f(np.u.base, .8 * pulse);
+  gl.uniform1f(np.u.keep, 1);
+  gl.uniform1f(np.u.mid, 1);
+  gl.uniform3fv(np.u.color, [ 1, .22, .14 ]);
+  gl.bindBuffer(gl.ARRAY_BUFFER, impactBeamBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.DYNAMIC_DRAW);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+  if (gridInstancing) {
+    const attrs = [ [ "a", 3, 0 ], [ "b", 3, 12 ], [ "ring", 1, 24 ], [ "span", 2, 28 ] ];
+    bindAttrs(np, attrs, 36);
+    for (const [ name ] of attrs) gridInstancing.vertexAttribDivisorANGLE(np.a[name], 1);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gridCornerBuffer);
+    bindAttrs(np, [ [ "corner", 2, 0 ] ], 8);
+    gridInstancing.drawArraysInstancedANGLE(gl.TRIANGLES, 0, 6, 1);
+    for (const [ name ] of attrs) gridInstancing.vertexAttribDivisorANGLE(np.a[name], 0);
+  } else {
+    bindAttrs(np, [ [ "a", 3, 0 ], [ "b", 3, 12 ], [ "corner", 2, 24 ], [ "ring", 1, 32 ], [ "span", 2, 36 ] ], 44);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+  }
+  unbindAttrs(np);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  // Place the tag at the beam's top in screen space.
+  const r = sub(top, eye), v = [ 0, 0, 0, 0 ], c = [ 0, 0, 0, 0 ];
+  for (let i = 0; i < 4; i++) v[i] = rot[i] * r[0] + rot[4 + i] * r[1] + rot[8 + i] * r[2] + rot[12 + i];
+  for (let i = 0; i < 4; i++) c[i] = proj[i] * v[0] + proj[4 + i] * v[1] + proj[8 + i] * v[2] + proj[12 + i] * v[3];
+  if (c[3] <= 0) {
+    impactTag.hidden = true;
+    return;
+  }
+  const x = (c[0] / c[3] * .5 + .5) * canvas.clientWidth, y = (.5 - c[1] / c[3] * .5) * canvas.clientHeight;
+  impactTag.style.transform = "translate(" + Math.round(x) + "px," + Math.round(y) + "px)";
+  impactTag.textContent = "IMPACT " + impactState.tti.toFixed(1) + " s · " + lengthText(impactState.dist);
 }
 
 const instrumentCanvas = $("instruments"), instrumentCtx = instrumentCanvas.getContext("2d");
@@ -6541,8 +6645,10 @@ function render(dt = 0) {
   gl.uniform1f(loc.material, cfg.terrainMaterials ? 1 : 0);
   gl.uniform1f(loc.textureStrength, cfg.landscapeTextureStrength);
   bindGridPaint(active ? p : null, we, B, nest);
+  bindImpactPaint(we, B);
   drawPlanet(we, M, B, rot, projection, far);
   setGridPaint(false);
+  gl.uniform4f(impactLoc.info, 0, 0, 0, 0);
   drawClouds(eye, target, w / h, fov, up, B, we);
   gl.uniform1f(loc.material, 0);
   gl.uniform1f(loc.fog, 0);
