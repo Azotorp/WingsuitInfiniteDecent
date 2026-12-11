@@ -1,7 +1,7 @@
 // Main game entry point: WebGL, spherical terrain streaming, flight, UI and input.
 import {
   defaults
-} from "./config.js?v=0.20.1-pressure1";
+} from "./config.js?v=0.21.0-hud1";
 
 import {
   clamp,
@@ -1118,9 +1118,10 @@ const gridPaintLoc = Object.fromEntries([ "gridPaintOn", "gridFrame", "gridEyeA"
 let gridPaintActive = false, impactState = null;
 const impactLoc = { pos: gl.getUniformLocation(prog, "impactPos"), info: gl.getUniformLocation(prog, "impactInfo") };
 
-// The bullseye radius grows with distance so it stays readable from afar.
+// The bullseye radius is a fixed share of its distance from the camera, so it keeps the
+// same on-screen size from 1 km or 1,000 km away.
 function impactRadius(dist) {
-  return clamp(dist * .03, 4, 5e3);
+  return clamp(dist * .03, 1.5, 1e6);
 }
 function bindImpactPaint(we, B) {
   const on = !!(impactState && cfg.prediction && active);
@@ -1130,7 +1131,7 @@ function bindImpactPaint(we, B) {
   }
   const t = performance.now() / 1e3, rate = .8 + 4 / (impactState.tti + .6);
   gl.uniform3fv(impactLoc.pos, local(sub(impactState.pos, we), B));
-  gl.uniform4f(impactLoc.info, impactRadius(impactState.dist), 1, t * rate % 1, clamp(1.4 - impactState.tti / 8, .3, 1));
+  gl.uniform4f(impactLoc.info, impactRadius(Math.hypot(...sub(impactState.pos, we))), 1, t * rate % 1, clamp(1.4 - impactState.tti / 8, .3, 1));
 }
 
 function setGridPaint(on) {
@@ -5233,7 +5234,10 @@ let prediction = {
 // longer substeps than the live 60 Hz clock when the motion is well resolved.
 
 function forecastStepSize(p, powered, turn, dive, holdPosture, t) {
-  let safe = Math.min(.05, gravityTimeStep(p.y), boosterTimeStep(powered));
+  // Far above the highest terrain the forecast can take longer steps; the curvature and
+  // angular limits below still keep turns and pull-outs resolved.
+  const clear = p.y - cfg.maxHeight, cap = clear > 2e4 ? .25 : clear > 3e3 ? .12 : .05;
+  let safe = Math.min(cap, gravityTimeStep(p.y), boosterTimeStep(powered));
   if (t < .15 || p.takeoff || p.jumping) return Math.min(safe, AIR_STEP);
   let angular=Math.hypot(p.flightControl?.pitchRate||0,p.flightControl?.rollRate||0,p.flightControl?.yawRate||0)+Math.abs(turn)*1.9+Math.abs(dive)*1.6;
   let speed = Math.max(1, Math.hypot(...p.vel)), curvature = Math.max(0, p.gLoad || 0) * 9.81 / speed;
@@ -5243,12 +5247,44 @@ function forecastStepSize(p, powered, turn, dive, holdPosture, t) {
 // When controls are neutral, forecast the same natural trim as live flight.
 
 function forecastFixedBody(p,powered,controls,mode){return false;}
+// Ramer–Douglas–Peucker on the forecast: drops points that lie within a small distance of
+// the straight line between their neighbours. The allowed error grows with distance ahead
+// (about 0.1° of view), so long forecasts stay smooth and cheap to draw without visible kinks.
+function simplifyForecast(f) {
+  const pts = f.points, n = pts.length;
+  if (n < 64) return f;
+  const along = [ 0 ];
+  for (let i = 1; i < n; i++) along.push(along[i - 1] + Math.hypot(...sub(pts[i], pts[i - 1])));
+  const keep = new Uint8Array(n), stack = [ [ 0, n - 1 ] ];
+  keep[0] = keep[n - 1] = 1;
+  while (stack.length) {
+    const [ a, b ] = stack.pop();
+    if (b - a < 2) continue;
+    const A = pts[a], AB = sub(pts[b], A), len2 = Math.max(1e-12, dot(AB, AB)), tol = clamp(along[a] * .002, .03, 25);
+    let worst = -1, at = -1;
+    for (let i = a + 1; i < b; i++) {
+      const AP = sub(pts[i], A), t = clamp(dot(AP, AB) / len2, 0, 1), d = Math.hypot(...sub(AP, mul(AB, t)));
+      if (d > worst) {
+        worst = d;
+        at = i;
+      }
+    }
+    if (worst > tol) {
+      keep[at] = 1;
+      stack.push([ a, at ], [ at, b ]);
+    }
+  }
+  const pick = arr => arr.filter((_, i) => keep[i]);
+  return { ...f, points: pick(pts), speeds: pick(f.speeds), times: pick(f.times) };
+}
+
 function predictFlight(p, powered, braking = false, controls = flightControls(), mode = cfg.predictionMode) {
   let pose = {
     ...p,
     vel: p.vel.slice(), flightControl: p.flightControl ? {...p.flightControl} : null, attitude: bodyFrame(p), grounded: false
-  }, points = [ world([ p.x, p.y, p.z ]) ], speeds = [ Math.hypot(...p.vel) ], times = [ 0 ], t = 0, distance = 0, horizon = cfg.predictionSeconds, collisionChecks = 0, turn=mode==="held"?controls.turn:0,dive=mode==="held"?controls.dive:0,holdPosture=forecastFixedBody(p, powered, controls, mode);
-  for (let k = 0; k < 18e3 && t < horizon - 1e-7; k++) {
+  }, points = [ world([ p.x, p.y, p.z ]) ], speeds = [ Math.hypot(...p.vel) ], times = [ 0 ], t = 0, distance = 0, horizon = cfg.predictionUntilImpact ? 14400 : cfg.predictionSeconds, collisionChecks = 0, turn=mode==="held"?controls.turn:0,dive=mode==="held"?controls.dive:0,holdPosture=forecastFixedBody(p, powered, controls, mode);
+  const maxSteps = cfg.predictionUntilImpact ? 3e4 : 18e3, maxChecks = cfg.predictionUntilImpact ? 1.2e5 : 3e4, maxDistance = cfg.predictionUntilImpact ? Math.max(15e5, TAU * (radius() + p.y)) : 15e5;
+  for (let k = 0; k < maxSteps && t < horizon - 1e-7; k++) {
     let dt = Math.min(horizon - t, forecastStepSize(pose, powered, turn, dive, holdPosture, t));
     if (!(dt > 0)) break;
     let m = airMotion(pose, dt, turn, dive, powered, braking, holdPosture);
@@ -5259,7 +5295,7 @@ function predictFlight(p, powered, braking = false, controls = flightControls(),
     points.push(m.next);
     speeds.push(pose.speed);
     times.push(t);
-    if (m.hit) return {
+    if (m.hit) return simplifyForecast({
       points: points,
       speeds: speeds,
       times: times,
@@ -5269,10 +5305,10 @@ function predictFlight(p, powered, braking = false, controls = flightControls(),
       distance: distance,
       collisionChecks: collisionChecks,
       complete: true
-    };
-    if (collisionChecks > 3e4 || distance > 15e5) break;
+    });
+    if (collisionChecks > maxChecks || distance > maxDistance) break;
   }
-  return {
+  return simplifyForecast({
     points: points,
     speeds: speeds,
     times: times,
@@ -5281,7 +5317,7 @@ function predictFlight(p, powered, braking = false, controls = flightControls(),
     distance: distance,
     collisionChecks: collisionChecks,
     complete: t >= horizon - 1e-6
-  };
+  });
 }
 
 // Orbit-cruise forecast: replay the same cruise step on a copy of your state
@@ -5376,7 +5412,7 @@ function refreshPrediction(p) {
   if (tapeRunStart === null || p.distance < tapeRunStart) tapeRunStart = p.distance;
   let now = performance.now(), powered = boostOn(), braking = brakeOn(), controls = flightControls(), posture = forecastFixedBody(p, powered, controls, cfg.predictionMode), frame = bodyFrame(p), key = [ cfg.predictionMode, ...[ ...frame.f, ...frame.r ].map(v => Math.round(v * 100)), ...p.vel.map(v => Math.round(v * 2)), Math.round((p.flightControl?.pitchRate||0)*100),Math.round((p.flightControl?.rollRate||0)*100),Math.round((p.flightControl?.yawRate||0)*100),Math.round((p.rangeTrim||0)*10),Math.round(controls.turn*50), Math.round(controls.dive * 50), !!orbitLock, orbitLock?.alt, powered, braking, cfg.brakeStrength, cfg.brakeThrottle, cfg.predictionSeconds, cfg.terminalMode, gravityConfigKey(), cfg.seaLevelPressure, atmosphereTop(), cfg.boost, cfg.throttle, cfg.pilotMass, cfg.wingArea, cfg.pilotScale, cfg.flightInputTime, cfg.bankMode, cfg.bankLimit, cfg.turnCoordination, cfg.brakeMode, cfg.brakeDrag, !!p.takeoff ].join(",");
   let inputEdge = !prediction.controls || prediction.posture !== posture || powered !== prediction.powered || braking !== prediction.braking || controls.dive !== prediction.controls.dive && (controls.dive === 0 || Math.abs(controls.dive) === 1 || prediction.controls.dive === 0) || controls.turn !== prediction.controls.turn && (controls.turn === 0 || Math.abs(controls.turn) === 1 || prediction.controls.turn === 0);
-  let changed = key !== pathKey, interval = Math.max(changed ? mobile ? 25 : 16 : mobile ? 60 : 33, pathComputeMs * (mobile ? 2.5 : 1.6));
+  let changed = key !== pathKey, interval = Math.max(changed ? mobile ? 25 : 16 : mobile ? 60 : 33, pathComputeMs * (mobile ? 6 : 4));
   if (!inputEdge && now - pathStamp < interval) return;
   pathStamp = now;
   pathKey = key;
@@ -5503,7 +5539,7 @@ const ribbonVS = "precision " + precision + " float;attribute vec3 center;attrib
 // thin carved line exactly on it. A slab takes the colour of the largest size
 // its mark is a multiple of (every 10th 1 m slab is green, every 100th blue
 // ...). When a size streams past too fast it hands over to the next size up.
-const ribbonFS = (ribbonDerivatives ? "#extension GL_OES_standard_derivatives : enable\n#define RIBBON_DERIV 1\n" : "") + `precision ${precision} float;uniform vec3 palette[8];uniform float rankVis[8];uniform float rankStep[8];uniform float rankOff[8];uniform float rankIdx[8];uniform float kind;uniform float time;uniform float opacity;uniform float hitDist;uniform float endDist;uniform float maxAge;uniform float halfWidth;uniform float warnDist;uniform float pulseRate;varying float vAcross;varying float vDist;varying float vStation;varying float vAge;varying float vFace;varying float vEye;varying vec3 vBary;
+const ribbonFS = (ribbonDerivatives ? "#extension GL_OES_standard_derivatives : enable\n#define RIBBON_DERIV 1\n" : "") + `precision ${precision} float;uniform vec3 palette[8];uniform float rankVis[8];uniform float rankStep[8];uniform float rankOff[8];uniform float rankIdx[8];uniform float kind;uniform float time;uniform float opacity;uniform float hitDist;uniform float endDist;uniform float fadeLen;uniform float fadeCurve;uniform float maxAge;uniform float halfWidth;uniform float warnDist;uniform float pulseRate;varying float vAcross;varying float vDist;varying float vStation;varying float vAge;varying float vFace;varying float vEye;varying vec3 vBary;
 vec2 rHash2(vec2 p){p=vec2(dot(p,vec2(127.1,311.7)),dot(p,vec2(269.5,183.3)));return fract(sin(p)*43758.5453);}
 vec3 tierColor(float idx){vec3 c=palette[0];for(int k=1;k<8;k++)if(float(k)<=idx+.5)c=palette[k];return c;}
 void main(){
@@ -5526,7 +5562,7 @@ void main(){
  float glass=.2+.32*shade+.45*rim+.55*mark;
  float alpha;
  if(kind<.5){
-  alpha=opacity*glass*smoothstep(.8,3.5,vDist)*(1.-smoothstep(endDist*.9,endDist,vDist))*smoothstep(.4,2.5,vEye);
+  alpha=opacity*glass*smoothstep(.8,3.5,vDist)*(1.-pow(smoothstep(endDist-fadeLen,endDist,vDist),fadeCurve))*smoothstep(.4,2.5,vEye);
   if(hitDist>0.){
    float w=smoothstep(hitDist-warnDist,hitDist,vDist);
    vec3 warm=mix(vec3(1.,.62,.18),vec3(1.,.14,.1),smoothstep(.45,1.,w));
@@ -5552,7 +5588,7 @@ void main(){
  gl_FragColor=vec4(col,clamp(alpha,0.,1.));
 }`;
 
-const rp = locations(makeProgram(ribbonVS, ribbonFS), [ "center", "side", "across", "dist", "station", "age", "face", "bary", "shard", "shardPos" ], [ "rot", "proj", "viewport", "tileRel", "minPx", "down", "palette[0]", "rankVis[0]", "rankStep[0]", "rankOff[0]", "rankIdx[0]", "kind", "time", "opacity", "hitDist", "endDist", "maxAge", "halfWidth", "warnDist", "pulseRate" ]);
+const rp = locations(makeProgram(ribbonVS, ribbonFS), [ "center", "side", "across", "dist", "station", "age", "face", "bary", "shard", "shardPos" ], [ "rot", "proj", "viewport", "tileRel", "minPx", "down", "palette[0]", "rankVis[0]", "rankStep[0]", "rankOff[0]", "rankIdx[0]", "kind", "time", "opacity", "hitDist", "endDist", "fadeLen", "fadeCurve", "maxAge", "halfWidth", "warnDist", "pulseRate" ]);
 
 const ribbonBuffer = gl.createBuffer();
 
@@ -5660,6 +5696,24 @@ function trailShards(samples, origin, stationBase, half, drop) {
   return out;
 }
 
+// The level line: from the top of the impact beam (exactly your altitude) back toward you
+// along the planet's curve at that altitude, in the same glass as the forecast. It stops
+// 3 m short of you and vanishes over its last 10 m, so with the beam it forms a right
+// angle (an arc over long distances) showing the drop between you and the impact.
+function levelLine(p, origin, half, drop, thick) {
+  const pos = impactState.pos, rr = radius() + p.y, above = p.y - (Math.hypot(...pos) - radius());
+  if (above < 30) return null;
+  const a = norm(pos), b = norm(origin), angle = Math.acos(clamp(dot(a, b), -1, 1)), length = angle * rr - 3;
+  if (!(length > 6)) return null;
+  const n = Math.max(2, Math.min(240, Math.ceil(length / 25))), axis = Math.hypot(...cross(a, b)) > 1e-9 ? norm(cross(a, b)) : null, samples = [];
+  if (!axis) return null;
+  for (let i = 0; i <= n; i++) {
+    const d = length * i / n, u = rotateAround(a, axis, d / rr), q = mul(u, rr), t = rotateAround(cross(axis, a), axis, d / rr);
+    samples.push({ p: q, r: cross(u, t), d: d, s: d, age: 0 });
+  }
+  return { data: ribbonSlab(samples, origin, 0, half, drop, thick), length: length };
+}
+
 function drawRibbon(data, kind, opacity, minPx, extra) {
   if (!data.length || opacity <= 0) return;
   gl.uniform1f(rp.u.kind, kind);
@@ -5667,6 +5721,9 @@ function drawRibbon(data, kind, opacity, minPx, extra) {
   gl.uniform1f(rp.u.minPx, minPx);
   gl.uniform1f(rp.u.hitDist, extra.hitDist || 0);
   gl.uniform1f(rp.u.endDist, extra.endDist || 1e9);
+  // Far-end fade: the forecast fades over its last 10%; the level line holds, then vanishes quickly.
+  gl.uniform1f(rp.u.fadeLen, extra.fadeLen || (extra.endDist || 1e9) * .1);
+  gl.uniform1f(rp.u.fadeCurve, extra.fadeCurve || 1);
   gl.uniform1f(rp.u.maxAge, extra.maxAge || 1);
   gl.bindBuffer(gl.ARRAY_BUFFER, ribbonBuffer);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.DYNAMIC_DRAW);
@@ -5710,6 +5767,7 @@ function drawPrediction(p, eye, rot, proj, w, h) {
       ahead = ribbonSlab(thinSamples(samples, 1200), origin, stationBase, half, drop, thick);
     }
   }
+  const level = impactState ? levelLine(p, origin, half, drop, thick) : null;
   if (!behind.length && !ahead.length) return;
   gl.enable(gl.BLEND);
   gl.enable(gl.DEPTH_TEST);
@@ -5738,6 +5796,7 @@ function drawPrediction(p, eye, rot, proj, w, h) {
   // as perspective; only a 1.5 px floor keeps far glass from flickering out.
   drawRibbon(behind, 1, cfg.trailOpacity, 1.5 * dpr, { maxAge: cfg.trailSeconds });
   drawRibbon(ahead, 0, cfg.predictionOpacity, 1.5 * dpr, { hitDist: hitDist, endDist: endDist });
+  if (level) drawRibbon(level.data, 0, cfg.predictionOpacity, 1.5 * dpr, { endDist: level.length, fadeLen: 10, fadeCurve: 3 });
   drawImpactBeam(p, origin, eye, rot, proj, w, h);
   gl.depthMask(true);
   gl.disable(gl.BLEND);
@@ -5745,16 +5804,15 @@ function drawPrediction(p, eye, rot, proj, w, h) {
 }
 
 // A thin red beam rises from the impact point to exactly your current altitude, so its
-// length is the height you have above the impact. A tick at its top marks your altitude,
-// and an info card shows time, path distance, height and speed. The card sits on a 45°
+// length is the height you have above the impact; the level line (levelLine) joins its top
+// back to you. An info card shows time, path distance, height and speed. The card sits on a 45°
 // leader beside the impact point when that is on screen, and docks beside the pilot with
 // an arrow toward the impact when it is not (looking up, climbing away, behind you).
 const impactBeamBuffer = gl.createBuffer();
-let impactTag = null, impactAltTag = null;
+let impactTag = null;
 
 function hideImpactTags() {
   if (impactTag) impactTag.hidden = true;
-  if (impactAltTag) impactAltTag.hidden = true;
 }
 
 function impactTags() {
@@ -5763,11 +5821,7 @@ function impactTags() {
   impactTag.className = "impactTag";
   impactTag.setAttribute("aria-hidden", "true");
   impactTag.innerHTML = '<i class="impactArrow"></i><div class="impactCard"><b class="impactTime"></b><span class="impactRow"><em>path</em><span class="impactPath"></span></span><span class="impactRow"><em>height</em><span class="impactHeight"></span></span><span class="impactRow"><em>speed</em><span class="impactSpeed"></span></span></div>';
-  impactAltTag = document.createElement("div");
-  impactAltTag.className = "impactAltTag";
-  impactAltTag.setAttribute("aria-hidden", "true");
-  impactAltTag.innerHTML = '<i></i><span></span>';
-  $("hud").append(impactTag, impactAltTag);
+  $("hud").append(impactTag);
 }
 
 // World point to CSS pixels; null when behind the camera.
@@ -5827,15 +5881,9 @@ function drawImpactBeam(p, origin, eye, rot, proj, w, h) {
 
 function placeImpactTags(p, origin, top, above, eye, rot, proj) {
   const W = canvas.clientWidth, H = canvas.clientHeight, margin = 14;
-  const target = screenPoint(impactState.pos, eye, rot, proj), topPt = screenPoint(top, eye, rot, proj), pilot = screenPoint(origin, eye, rot, proj) || [ W / 2, H * .55 ];
+  const target = screenPoint(impactState.pos, eye, rot, proj), pilot = screenPoint(origin, eye, rot, proj) || [ W / 2, H * .55 ];
   // Keep clear of the bottom stats bar.
   const bottom = Math.min(72, H * .14), onScreen = q => q && q[0] > margin && q[0] < W - margin && q[1] > margin && q[1] < H - bottom;
-  // Altitude tick at the top of the beam.
-  impactAltTag.hidden = !(onScreen(topPt) && above > 30);
-  if (!impactAltTag.hidden) {
-    impactAltTag.style.transform = "translate(" + Math.round(topPt[0]) + "px," + Math.round(topPt[1]) + "px)";
-    impactAltTag.lastChild.textContent = "your altitude · " + lengthText(above) + " above impact";
-  }
   impactTag.hidden = false;
   impactTag.querySelector(".impactTime").textContent = "IMPACT " + impactState.tti.toFixed(1) + " s";
   impactTag.querySelector(".impactPath").textContent = lengthText(impactState.dist);
@@ -5930,6 +5978,39 @@ function tapeStep(value, base) {
   return (q <= 1 ? 1 : q <= 2 ? 2 : q <= 5 ? 5 : 10) * p;
 }
 
+// Vertical room for the speed, altitude and pressure tapes: from just under the pause
+// button and title block down to just above the thumbstick rings (readouts included), or
+// above the power panel on desktop. Re-measured from the page twice a second.
+let hudBoundsCache = null;
+
+function hudBounds(W, H, scale, font) {
+  const now = performance.now(), c = hudBoundsCache;
+  if (c && c.W === W && c.H === H && now - c.t < 500) return c;
+  const base = canvas.getBoundingClientRect(), rect = e => {
+    if (!e || e.hidden) return null;
+    const r = e.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 ? r : null;
+  };
+  let ceiling = H * .14, leftFloor = H * .76, rightFloor = H * .76;
+  for (const r of [ rect($("quickPause")), rect(document.querySelector("#hud .top > div")) ]) if (r && r.bottom - base.top < H * .3) ceiling = Math.max(ceiling, r.bottom - base.top);
+  for (const id of [ "camStick", "flightStick" ]) {
+    const r = rect($(id));
+    if (!r) continue;
+    // The visible ring is 34% of the stick's touch area radius-wise.
+    const ringTop = (r.top + r.bottom) / 2 - base.top - r.width * .34;
+    if ((r.left + r.right) / 2 - base.left < W / 2) leftFloor = Math.min(leftFloor, ringTop); else rightFloor = Math.min(rightFloor, ringTop);
+  }
+  const power = rect($("throttleHud"));
+  if (power && power.left - base.left > W * .55) rightFloor = Math.min(rightFloor, power.top - base.top);
+  let top = ceiling + 13 * scale + font + 8, bottom = Math.min(leftFloor - 15 * scale - font - 6, rightFloor - 31 * scale - font - 6);
+  if (bottom - top < H * .25) {
+    top = H * .29;
+    bottom = H * .64;
+  }
+  hudBoundsCache = { W: W, H: H, t: now, top: top, bottom: bottom };
+  return hudBoundsCache;
+}
+
 function drawInstruments(p) {
   instrumentCanvas.hidden = !active || settingsOpen || !cfg.instruments || p.grounded || !launched || crashed;
   if (instrumentCanvas.hidden) return;
@@ -5964,10 +6045,13 @@ function drawInstruments(p) {
     c.textAlign = align;
     c.fillText(t, x, y);
   }
-  // Separate left and right pitch bars, no lines over the pilot.
+  // Separate left and right pitch bars, no lines over the pilot. On phones the bars are
+  // shorter, and on every screen they stop above the centre readouts so the text stays clear.
+  if (mobile) wing *= .7;
+  const ladderTop = H * .2, ladderBottom = H * (mobile ? .65 : .735) - font * 1.4;
   for (let a = Math.max(-90, Math.ceil((pitch - 40) / 5) * 5); a <= Math.min(90, pitch + 40); a += 5) {
     let y = cy + (pitch - a) * ppd;
-    if (y < H * .25 || y > H * .73) continue;
+    if (y < ladderTop || y > ladderBottom) continue;
     let l = a % 10 === 0 ? wing : wing * .48;
     line(cx - gap - l, y, cx - gap, y, a === 0 ? "#ffffff" : muted);
     line(cx + gap, y, cx + gap + l, y, a === 0 ? "#ffffff" : muted);
@@ -5979,7 +6063,7 @@ function drawInstruments(p) {
   line(cx - gap - 12 * scale, cy, cx - gap + 5 * scale, cy, "#fff");
   line(cx + gap - 5 * scale, cy, cx + gap + 12 * scale, cy, "#fff");
   let fy = cy + (pitch - flightPitch) * ppd;
-  if (fy > H * .25 && fy < H * .73) {
+  if (fy > ladderTop && fy < ladderBottom) {
     for (let sign of [ -1, 1 ]) {
       let x = cx + sign * (gap + wing * .55);
       c.strokeStyle = "#ffdf83";
@@ -5991,7 +6075,8 @@ function drawInstruments(p) {
     }
   }
   // Dual-unit scrolling tapes, no center boxes.
-  let top = H * .29, bottom = H * .64, mid = (top + bottom) / 2, compact = W < 620;
+  const bounds = hudBounds(W, H, scale, font);
+  let top = bounds.top, bottom = bounds.bottom, mid = (top + bottom) / 2, compact = W < 620;
   function tape(side, value, step, title, secondary, primary, currentSecondary, currentPrimary) {
     let per = (bottom - top) / 8, yellow = "#ffe16d", start = Math.ceil(value / step - 4), end = Math.floor(value / step + 4);
     c.font = "600 " + (compact ? font * .78 : font * .9) + "px system-ui";
@@ -7195,7 +7280,11 @@ function buildSettings() {
     cfg.prediction = v;
     pathStamp = -Infinity;
   });
-  range(hud, "Glass ahead (seconds)", .5, 120, .1, () => cfg.predictionSeconds, v => {
+  check(hud, "Forecast until impact (no time limit)", () => cfg.predictionUntilImpact, v => {
+    cfg.predictionUntilImpact = v;
+    pathStamp = -Infinity;
+  });
+  range(hud, "Glass ahead when limited (seconds)", .5, 120, .1, () => cfg.predictionSeconds, v => {
     cfg.predictionSeconds = v;
     pathStamp = -Infinity;
   }, v => v.toFixed(1) + " s");
@@ -7639,7 +7728,7 @@ function smoothStick(value, target, dt, smoothing) {
 
 // axis "x" or "y" locks a stick to one direction (input and knob travel); null keeps it two-axis.
 function bindStick(id, set, axis = null) {
-  let e = $(id), knob = e.querySelector("i"), pid = null, origin = null, target = [ 0, 0 ], value = [ 0, 0 ], reach = 1;
+  let e = $(id), knob = e.querySelector("i"), pid = null, origin = null, target = [ 0, 0 ], value = [ 0, 0 ], reach = 1, travel = 1;
   function reset() {
     let old = pid;
     pid = null;
@@ -7661,7 +7750,8 @@ function bindStick(id, set, axis = null) {
     target = stickVector(x, y, cfg.touchDeadzone, cfg.touchCurve, cfg.touchAxisDeadzone);
     value = value.map((v, i) => target[i] === 0 ? 0 : v);
     set(value);
-    knob.style.transform = "translate(" + x / m * reach + "px," + y / m * reach + "px)";
+    // Thumb travel (reach) is unchanged; the knob slides within the ring (travel).
+    knob.style.transform = "translate(" + x / m * travel + "px," + y / m * travel + "px)";
   }
   e.onpointerdown = ev => {
     if (!active || portraitBlocked() || pid !== null) return;
@@ -7669,6 +7759,7 @@ function bindStick(id, set, axis = null) {
     let r = e.getBoundingClientRect();
     pid = ev.pointerId;
     reach = Math.max(1, r.width * .33);
+    travel = Math.max(1, r.width * .2);
     origin = [ ev.clientX, ev.clientY ];
     if (cfg.floatingSticks) {
       reach = Math.max(1, r.width * .3);

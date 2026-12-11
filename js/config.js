@@ -86,6 +86,7 @@ export const defaults = {
   "instruments": true,
   "prediction": true,
   "predictionMode": "posture",
+  "predictionUntilImpact": true,
   "predictionStyleRevision": 2,
   "predictionSeconds": 45,
   "predictionOpacity": .85,
