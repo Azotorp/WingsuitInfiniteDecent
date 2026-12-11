@@ -2037,7 +2037,9 @@ function controlAttitude(p,dt,turn,dive,powered=false,braking=false){
   const a=bodyFrame(p),env=flightAuthority(p,powered);
   const c=p.flightControl||(p.flightControl={pitch:0,roll:0,pitchRate:0,rollRate:0,yawRate:0});
   const response=1-Math.exp(-dt/Math.max(.03,cfg.flightInputTime));
-  c.pitch=mix(c.pitch,dive,response);c.roll=mix(c.roll,turn,response);
+  // The body-axis roll below banks opposite to its sign, so mirror the stick:
+  // right input (D, right arrow, stick or yoke right) must bank and turn right.
+  c.pitch=mix(c.pitch,dive,response);c.roll=mix(c.roll,-turn,response);
   if(p.takeoff&&!powered){
     if(p.jumping){c.pitch=c.roll=c.pitchRate=c.rollRate=c.yawRate=0;p.attitude=rotateBody(levelFrame(p.departureYaw),-Math.PI/2,0);}
     else{p.departureYaw=wrapAngle(p.departureYaw-turn*dt*1.8);const t=smooth(clamp(((p.jumpAge||0)+dt)/.32,0,1));p.attitude=levelFrame(p.departureYaw,mix(-Math.PI/2+.08,12*Math.PI/180,t));c.pitchRate=c.rollRate=c.yawRate=0;}
@@ -2061,7 +2063,7 @@ function controlAttitude(p,dt,turn,dive,powered=false,braking=false){
   else if(Math.abs(bank)>100*Math.PI/180)c.recoverRoll=true;
   else if(Math.abs(bank)<25*Math.PI/180)c.recoverRoll=false;
   const bankRecovery=c.recoverRoll?-Math.sign(bank)*Math.max(0,Math.abs(bank)-15*Math.PI/180)*neutralRoll*Math.max(0,2*assist-1)*1.5:0;
-  // Positive roll tips lift right, matching D/right input.
+  // Negative c.roll (right input) banks right.
   const pitchTorque=effort*(2.4*c.pitch+pitchRecovery)+act*2.3*c.pitch;
   const rollTorque=effort*(3*c.roll+bankRecovery)+act*2.7*c.roll;
   const yawTorque=effort*(1.8*beta+.18*c.roll);
