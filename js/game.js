@@ -1,7 +1,7 @@
 // Main game entry point: WebGL, spherical terrain streaming, flight, UI and input.
 import {
   defaults
-} from "./config.js?v=0.18.1-touch1";
+} from "./config.js?v=0.19.0-flight2";
 
 import {
   clamp,
@@ -59,10 +59,6 @@ const numberLimits = {
   forestDetail: [ 0, 2 ],
   startAltitudeKm: [ .001, 1e6 ],
   gridModelVersion: [ 1, 3 ],
-  gridMinOpacity: [ 0, 1 ],
-  gridMaxOpacity: [ 0, 1 ],
-  gridFadeSpeed: [ 1, 30 ],
-  gridVisibleScales: [ 1, 4 ],
   targetFps: [ 30, 240 ],
   renderScale: [ .4, 1 ],
   trailSeconds: [ .5, 180 ],
@@ -73,15 +69,14 @@ const numberLimits = {
   airDensity0: [ 0, 5 ],
   airScaleHeight: [ 1e3, 4e4 ],
   brakeDrag: [ 0, 3 ],
-  flightInputTime:[.03,.5],flightRecovery:[0,1],
+  flightInputTime: [ .03, .5 ],
+  bankLimit: [ 20, 90 ],
+  turnCoordination: [ 0, 1 ],
   settingsColumns: [ 1, 8 ],
   maxHeight: [ 0, 1e5 ],
   seed: [ -2147483648, 2147483647 ],
-  master: [ 0, 1 ],
   labelOpacityMultiplier: [ 0, 3 ],
   labelMaxPixels: [ 24, 144 ],
-  terminal: [ 1, MAX_CONFIG_KMH ],
-  multiplier: [ .1, 10 ],
   boost: [ 0, 9806.65 ],
   throttle: [ 0, 1 ],
   brakeStrength: [ 0, 200 ],
@@ -109,28 +104,9 @@ const numberLimits = {
   slideFriction: [ 0, .8 ],
   yokeRange: [ 40, 300 ],
   pilotScale: [ 1.2, 2.3 ],
-  fog: [ 1e4, 5e4 ],
-  turnRealism: [ 0, 1 ],
-  steering: [ .1, 3 ],
-  maxG: [ .5, 10 ],
-  pitchRate: [ 15, 240 ],
-  rollRate: [ 15, 360 ],
-  coordination: [ 0, 3 ],
-  aeroRevision: [ 3, 3 ],
-  glideTrim: [ 6, 20 ],
-  normalBankLimit: [ 30, 85 ],
-  acroLiftReserve: [ 1.5, 5 ],
-  airflowAlignment: [ .5, 4 ],
   cameraRecovery: [ 2, 20 ],
   pilotMass: [ 50, 140 ],
   wingArea: [ .5, 3 ],
-  wingIncidence: [ 0, 15 ],
-  stallAngle: [ 12, 35 ],
-  liftSlope: [ 1, 5 ],
-  parasiteDrag: [ .05, .5 ],
-  inducedDrag: [ .05, .6 ],
-  dragRealism: [ 0, 1 ],
-  brakeFlare: [ 0, 25 ],
   gravity: [ 0, 1e12 ],
   planetMass: [ 0, 1e32 ],
   cameraDistance: [ 1, 1e12 ],
@@ -143,19 +119,14 @@ const numberLimits = {
   touchOpacity: [ .25, 1 ],
   touchLookSpeed: [ .25, 3 ],
   touchLookReturn: [ .5, 8 ],
-  gridGhost: [ 0, 1 ],
-  predictionTapeWidth: [ .5, 10 ],
-  predictionRibbonWidth: [ .08, 2 ],
   predictionSeconds: [ .5, 120 ],
   predictionOpacity: [ 0, 1 ],
-  predictionWarning: [ 1, 30 ],
   walkSpeed: [ .5, MAX_CONFIG_SPEED ],
   runSpeed: [ 3, MAX_CONFIG_SPEED ],
   groundAcceleration: [ .5, 10 ],
   sprintMultiplier: [ 1, 5 ],
   groundDeceleration: [ .5, 15 ],
   jumpSpeed: [ 1, MAX_CONFIG_SPEED ],
-  passiveTumble: [ 0, 120 ],
   planetRadius: [ 1, 1e9 ],
   terrainScale: [ 100, 1e5 ],
   octaves: [ 1, 8 ],
@@ -172,11 +143,10 @@ const enums = {
   terminalMode: [ "vacuum", "static", "atmospheric" ],
   terrainMesh: [ "low", "balanced", "high", "ultra" ],
   cloudQuality: [ "low", "balanced", "high" ],
-  aeroCalibration: [ "terminal", "physical" ],
+  bankMode: [ "level", "hold", "free" ],
   brakeMode: [ "air", "powered" ],
   crashMode: [ "summit", "nearby" ],
   gridMode: [ "smart", "auto", "manual" ],
-  gridDetail: [ "low", "balanced", "high" ],
   noiseType: [ "perlin", "ridged", "billow" ]
 };
 
@@ -186,22 +156,9 @@ function isSettingsObject(v) {
 
 // Shared crossing-time slider milestones, in seconds.
 const GRID_TIME_MAX=3600;
-const GRID_TIME_STOPS=(()=>{
-  const stops=[0,.001,.002,.005,.01,.02,.05,.1,.2,.5];
-  const append=(first,last,step)=>{for(let v=first;v<=last;v+=step)stops.push(v);};
-  append(1,25,1);append(30,60,5);append(70,120,10);
-  append(135,180,15);append(200,300,20);append(330,600,30);
-  append(660,1200,60);append(1320,1800,120);append(2100,3600,300);
-  return Object.freeze(stops);
-})();
 function normalizeGridTime(value){
   const v=clamp(value,0,GRID_TIME_MAX);
   return v>=1?Math.round(v):v||0;
-}
-function gridTimeStopIndex(v){
-  let lo=0,hi=GRID_TIME_STOPS.length-1;
-  while(lo<hi){const mid=(lo+hi)>>1;if(GRID_TIME_STOPS[mid]<v)lo=mid+1;else hi=mid;}
-  return lo>0 && v-GRID_TIME_STOPS[lo-1]<=GRID_TIME_STOPS[lo]-v?lo-1:lo;
 }
 function validateGridSettings(c, i) {
   // Legacy cutoff fields remain compatible with existing exported settings.
@@ -268,13 +225,9 @@ function normalizeSettings(saved, strict = false) {
   }
   if (strict && !known) throw Error("No recognized Infinite Descent settings");
   if (saved.flightModelVersion !== 1) {
-    for (const k of [ "pilotMass", "wingArea", "terminalMode", "airDensity0", "airScaleHeight", "brakeDrag", "flightInputTime","flightRecovery","brakeMode", "brakeStrength", "brakeThrottle", "boost", "throttle" ]) result[k] = defaults[k];
+    for (const k of [ "pilotMass", "wingArea", "terminalMode", "airDensity0", "airScaleHeight", "brakeDrag", "flightInputTime", "bankMode", "bankLimit", "turnCoordination", "brakeMode", "brakeStrength", "brakeThrottle", "boost", "throttle" ]) result[k] = defaults[k];
   }
   result.flightModelVersion = 1;
-  if (saved.predictionStyleRevision !== 1 && saved.predictionStyleRevision !== 2) {
-    if (saved.predictionTapeWidth === undefined || saved.predictionTapeWidth === 2.4) result.predictionTapeWidth = 1.6;
-    result.predictionTapeGradient = true;
-  }
   // Revision 2 brings the prediction back as the AR ribbon; switch it on once.
   if (saved.predictionStyleRevision !== 2) result.prediction = true;
   result.predictionStyleRevision = 2;
@@ -411,10 +364,6 @@ function hash(x, z) {
 function noise(x, z) {
   let a = Math.floor(x), b = Math.floor(z), u = smooth(x - a), v = smooth(z - b);
   return mix(mix(hash(a, b), hash(a + 1, b), u), mix(hash(a, b + 1), hash(a + 1, b + 1), u), v) * 2 - 1;
-}
-
-function fbm(x, z) {
-  return noise(x, z) * .57 + noise(x * 2.07 + 13, z * 2.07 - 4) * .27 + noise(x * 4.15 - 9, z * 4.15 + 5) * .11 + noise(x * 8.3, z * 8.3) * .05;
 }
 
 function radius() {
@@ -922,10 +871,6 @@ function rawTerrain(d, spacing = 0) {
     }
   }
   return Math.max(0, h);
-}
-
-function baseTerrainDir(d) {
-  return rawTerrain(d, 0) * cfg.maxHeight;
 }
 
 function normalizedHeight(h) {
@@ -1936,7 +1881,7 @@ let player, initialY, spawnOrigin = {
   x: 0,
   y: 0,
   z: 0
-}, active = false, crashed = false, launched = false, keys = {}, steer = [ 0, 0 ], camInput = [ 0, 0 ], last = 0, boostHeld = false, settingsOpen = false, wasActive = false, worldBefore = "", camYaw = 0, camPitch = .22, dragCam = null, jumpQueued = false, lastSafe = null, groundHeading = 0, orbitLock = null, showKeys = true, orbitNotice = "", orbitNoticeUntil = 0, boostLatched = false, camManual = false, brakeHeld = false, yokeDrag = null, yoke = [ 0, 0 ], meshBefore = "", lodBefore = "";
+}, active = false, crashed = false, launched = false, keys = {}, steer = [ 0, 0 ], last = 0, boostHeld = false, settingsOpen = false, wasActive = false, worldBefore = "", camYaw = 0, camPitch = .22, dragCam = null, jumpQueued = false, lastSafe = null, groundHeading = 0, orbitLock = null, showKeys = true, orbitNotice = "", orbitNoticeUntil = 0, boostLatched = false, camManual = false, brakeHeld = false, yokeDrag = null, yoke = [ 0, 0 ], meshBefore = "", lodBefore = "";
 
 let sprintEnabled = false;
 
@@ -1964,7 +1909,6 @@ function clearTouch(){rudderTouch=0;
   brakeHeld = false;
   clearYoke();
   steer = [ 0, 0 ];
-  camInput = [ 0, 0 ];
   boostHeld = false;
   jumpQueued = false;
   keys = {};
@@ -2410,50 +2354,80 @@ function flightAuthority(p, powered = false) {
   };
 }
 
+// Flight model v2. The suit's attitude is held by airflow moments, the way a real wingsuit is:
+// the pitch stick sets a target angle of attack (never past stall), the suit weathervanes into
+// the relative wind, the bank stick sets a bank angle (or roll rate, by setting), and turns are
+// coordinated by raising angle of attack with bank. Every airflow moment scales with dynamic
+// pressure, so it follows the atmosphere model: weaker in thin air, constant in constant-density
+// air and absent in vacuum. With little or no air (or under boost) a direct body actuator takes
+// over so the pilot can still orient; it never steers the velocity.
+const ATTITUDE = Object.freeze({
+  pullAlpha: 17 * Math.PI / 180, // full pull: just short of FLIGHT_BASE.stallStart
+  pushAlpha: -6 * Math.PI / 180, // full push: slightly negative lift for pushovers
+  rudderSlip: 20 * Math.PI / 180, // rudder buttons hold this much sideslip
+  pitchStiffness: 36, pitchDamping: 10.8, // ~6 rad/s natural frequency at full airflow
+  yawStiffness: 25, yawDamping: 9, // ~5 rad/s weathervane
+  rollDamping: 7, bankGain: 3, rollRateMax: 1.9, // bank angle follows the stick in about 1/3 s
+  airflowPressure: 200, // Pa at which airflow control reaches half strength
+  directPitch: 2.3, directRoll: 1.8, directYaw: 1.2, directDamping: 1.8 // no-air / boost actuator
+});
+
+function coordinatedAlpha(base, bank, strength) {
+  // Raise lift by the load factor a level turn at this bank needs, capped just short of stall.
+  const b = FLIGHT_BASE, c = Math.cos(bank);
+  if (strength <= 0 || c <= 0 || base <= 0) return base;
+  const n = Math.min(2.5, 1 / Math.max(.4, c)), cl = b.cl0 + b.slope * base;
+  if (cl <= 0) return base;
+  return Math.min(ATTITUDE.pullAlpha, (cl * (1 + (n - 1) * strength) - b.cl0) / b.slope);
+}
+
 function controlAttitude(p,dt,turn,dive,powered=false,braking=false){
-  const a=bodyFrame(p),env=flightAuthority(p,powered);
+  const a=bodyFrame(p),A=ATTITUDE;
   const c=p.flightControl||(p.flightControl={pitch:0,roll:0,pitchRate:0,rollRate:0,yawRate:0});
   const response=1-Math.exp(-dt/Math.max(.03,cfg.flightInputTime));
-  // The body-axis roll below banks opposite to its sign, so mirror the stick:
-  // right input (D, right arrow, stick or yoke right) must bank and turn right.
+  // c.roll is negative for right input; negative bank is a right bank.
   c.pitch=mix(c.pitch,dive,response);c.roll=mix(c.roll,-turn,response);
   if(p.takeoff&&!powered){
     if(p.jumping){c.pitch=c.roll=c.pitchRate=c.rollRate=c.yawRate=0;p.attitude=rotateBody(levelFrame(p.departureYaw),-Math.PI/2,0);}
     else{p.departureYaw=wrapAngle(p.departureYaw-turn*dt*1.8);const t=smooth(clamp(((p.jumpAge||0)+dt)/.32,0,1));p.attitude=levelFrame(p.departureYaw,mix(-Math.PI/2+.08,12*Math.PI/180,t));c.pitchRate=c.rollRate=c.yawRate=0;}
     syncAttitudeReadouts(p);return;
   }
-  // Body-axis moment approximation; never directly rotate the velocity.
-  const rho=airDensity(p.y),air=rho>1e-8&&env.speed>.1,q=air?env.q:0;
-  const pressure=q/(q+450),act=powered||rho<=1e-8?1:0;
-  const assist=clamp(cfg.flightRecovery??1,0,1);
-  const moment=(cfg.wingArea/1.4)*(85/Math.max(1,cfg.pilotMass))/Math.max(.2,cfg.pilotScale/1.8);
-  const effort=clamp(moment,.15,2)*pressure;
-  const v=air?mul(p.vel,1/env.speed):a.f;
-  const forward=dot(v,a.f),normal=dot(v,a.u),side=dot(v,a.r);
+  const speed=Math.hypot(...p.vel),rho=airDensity(p.y),q=.5*rho*speed*speed,air=rho>1e-8&&speed>.1;
+  // Airflow authority w (0 in vacuum) and direct actuator weight d (1 in vacuum or under boost).
+  const scale=clamp((cfg.wingArea/1.4)*(85/Math.max(1,cfg.pilotMass))/Math.max(.2,cfg.pilotScale/1.8),.3,2);
+  const w=air?q/(q+A.airflowPressure):0,d=Math.max(1-w,powered?1:0);
+  const v=air?mul(p.vel,1/speed):a.f,forward=dot(v,a.f),normal=dot(v,a.u),side=dot(v,a.r);
   const alpha=Math.atan2(-normal,forward),beta=Math.atan2(side,Math.hypot(forward,normal));
-  const neutralPitch=1-smooth(clamp(Math.abs(dive)/.12,0,1)),neutralRoll=1-smooth(clamp(Math.abs(turn)/.12,0,1));
-  // Neutral maintains deliberate pitch/bank; only extreme attitudes get recovery.
-  const pitchRecovery=Math.sign(alpha)*Math.max(0,Math.abs(alpha)-65*Math.PI/180)*neutralPitch*assist*2;
   const bank=Math.hypot(a.f[0],a.f[2])>.08?Math.atan2(-a.r[1],a.u[1]):0;
-  // Hysteresis: recover an accidental inversion to a useful attitude, not just to 100 degrees.
-  if(Math.abs(turn)>.12||assist<=.5||!air)c.recoverRoll=false;
-  else if(Math.abs(bank)>100*Math.PI/180)c.recoverRoll=true;
-  else if(Math.abs(bank)<25*Math.PI/180)c.recoverRoll=false;
-  const bankRecovery=c.recoverRoll?-Math.sign(bank)*Math.max(0,Math.abs(bank)-15*Math.PI/180)*neutralRoll*Math.max(0,2*assist-1)*1.5:0;
-  // Negative c.roll (right input) banks right.
-  const pitchTorque=effort*(2.4*c.pitch+pitchRecovery)+act*2.3*c.pitch;
-  const rollTorque=effort*(3*c.roll+bankRecovery)+act*2.7*c.roll;
-  // Rudder buttons yaw the live pilot (orbit cruise reads them separately).
+  const limit=clamp(cfg.bankLimit,20,90)*Math.PI/180,mode=cfg.bankMode;
+  // Pitch: the stick moves the target angle of attack; neutral is the glide trim.
+  const pull=-c.pitch,base=pull>=0?mix(FLIGHT_BASE.trim,A.pullAlpha,pull):mix(FLIGHT_BASE.trim,A.pushAlpha,-pull);
+  const target=coordinatedAlpha(base,bank,clamp(cfg.turnCoordination,0,1));
+  const spring=err=>Math.sin(clamp(err,-Math.PI/2,Math.PI/2));
+  // Positive pitch rate lowers the nose; positive yaw rate turns the nose toward body right.
+  const pitchTorque=w*scale*A.pitchStiffness*spring(alpha-target)+d*A.directPitch*c.pitch;
+  // Rudder buttons hold a sideslip against the weathervane (orbit cruise reads them separately).
   const rudder=p===player&&!orbitCruise?rudderTouch:0;
-  const yawTorque=effort*(1.8*beta+.18*c.roll-2.4*rudder)-act*1.2*rudder;
+  const yawTorque=w*scale*A.yawStiffness*spring(beta-rudder*A.rudderSlip)-d*A.directYaw*rudder;
+  // Roll: level = stick sets bank, centre levels; hold = stick sets roll rate, centre holds bank,
+  // both limited to the bank limit; free = unlimited roll rate for aerobatics.
+  let bankRate;
+  if(mode==="free")bankRate=c.roll*A.rollRateMax;
+  else if(mode==="hold"){
+    // While the stick is held the bank follows it; on release the current bank is captured and held.
+    const lead=.35;
+    if(Math.abs(c.roll)>.05||c.holdBank==null){c.holdBank=clamp(bank,-limit,limit);bankRate=clamp(c.roll*A.rollRateMax,(-limit-bank)/lead,(limit-bank)/lead);}
+    else bankRate=A.bankGain*wrapAngle(c.holdBank-bank);
+  }else bankRate=A.bankGain*wrapAngle(c.roll*limit-bank);
+  bankRate=clamp(bankRate,-A.rollRateMax,A.rollRateMax);
+  const rollDamp=w*A.rollDamping+d*A.directDamping;
   const integrate=(rate,torque,damping,cap)=>{const decay=Math.exp(-damping*dt);return clamp(rate*decay+torque*(1-decay)/damping,-cap,cap);};
-  const damping=.12+pressure*2.1+act*1.8;
-  c.pitchRate=integrate(c.pitchRate,pitchTorque,damping,1.6);
-  c.rollRate=integrate(c.rollRate,rollTorque,damping*.85,1.9);
-  c.yawRate=integrate(c.yawRate,yawTorque,damping*1.2,.9);
+  c.pitchRate=integrate(c.pitchRate,pitchTorque,.12+w*A.pitchDamping+d*A.directDamping,3);
+  c.yawRate=integrate(c.yawRate,yawTorque,.12+w*A.yawDamping+d*A.directDamping,2.5);
+  c.rollRate=integrate(c.rollRate,rollDamp*bankRate,.12+rollDamp,A.rollRateMax);
   // Simultaneous axis-angle increment, equivalent to quaternion integration.
-  const omega=add(add(mul(a.r,c.pitchRate),mul(a.u,c.yawRate)),mul(a.f,-c.rollRate)),speed=Math.hypot(...omega);
-  if(speed>1e-9){const axis=mul(omega,1/speed),angle=speed*dt;p.attitude=orthogonalFrame(rotateAround(a.f,axis,angle),rotateAround(a.r,axis,angle));}else p.attitude=a;
+  const omega=add(add(mul(a.r,c.pitchRate),mul(a.u,c.yawRate)),mul(a.f,-c.rollRate)),rate=Math.hypot(...omega);
+  if(rate>1e-9){const axis=mul(omega,1/rate),angle=rate*dt;p.attitude=orthogonalFrame(rotateAround(a.f,axis,angle),rotateAround(a.r,axis,angle));}else p.attitude=a;
   syncAttitudeReadouts(p);
 }
 
@@ -2530,7 +2504,6 @@ function orbitAvoidPlan(p,u,t,speed,vertical=0){
   for(const [x,h] of orbitAvoidScan.samples)slope=Math.max(slope,(h-p.y)/Math.max(1,x));
   return {target:orbitAvoidScan.target,slope};
 }
-function orbitAvoidTarget(p,u,t,speed,vertical=0){const plan=orbitAvoidPlan(p,u,t,speed,vertical);return plan?plan.target:-Infinity;}
 function orbitSweep(u,t,angle,startAlt,endAlt,avoid){
   if(Math.min(startAlt,endAlt)>cfg.maxHeight+(avoid?ORBIT_CLEARANCE:1.1))return {floor:-Infinity,hit:null};
   const length=Math.abs(angle)*(radius()+Math.max(startAlt,endAlt)),n=Math.max(1,Math.min(1024,Math.ceil(length/Math.max(.25,Math.min(3,radius()*.005)))));
@@ -2647,12 +2620,6 @@ function releaseJumpBoost() {
   pathStamp = -Infinity;
 }
 
-function applyBrake(v, dt, enabled) {
-  if (!enabled) return v;
-  let speed = Math.hypot(...v);
-  return speed > 0 ? mul(v, Math.max(0, 1 - cfg.brakeStrength * cfg.brakeThrottle * dt / speed)) : v;
-}
-
 function setBrakeThrottle(value) {
   let next = clamp(Math.round(Number(value) * 100) / 100, 0, 1);
   if (!Number.isFinite(next)) return;
@@ -2740,38 +2707,6 @@ function releaseOrbit() {
   orbitNotice = "ORBIT RELEASED · " + fmt(speed * 3.6) + " km/h (" + speed.toFixed(1) + " m/s)" + (drag > gravityAt(p.y) * 10 ? " · STRONG AIR DRAG" : " · momentum retained");
   orbitNoticeUntil = performance.now() + 5e3;
   updateTopSpeed(p);
-}
-
-function toggleOrbit(){if(settingsOpen)return;if(orbitCruise)clearOrbitModes();orbitAvoidScan=null;
-  if (orbitLock) {
-    releaseOrbit();
-    return;
-  }
-  if (!active || !launched || crashed || player.grounded) {
-    orbitNotice = "ORBIT LOCK — airborne only";
-    orbitNoticeUntil = performance.now() + 2400;
-    return;
-  }
-  let p = player, B = basis(p.x, p.z), u = B[1], t = norm(global([ Math.sin(p.yaw), 0, Math.cos(p.yaw) ], B));
-  p.flightControl = null;
-  orbitLock = {
-    alt: p.y,
-    u: u.slice(),
-    t: t,
-    angle: 0
-  };
-  boostLatched = false;
-  clearTouch();
-  p.pitch = 0;
-  p.bank = 0;
-  p.attitude = levelFrame(p.yaw);
-  p.takeoff = false;
-  p.stalled = false;
-  p.jumping = false;
-  p.speed = orbitSpeed(p.y);
-  p.vel = [ Math.sin(p.yaw) * p.speed, 0, Math.cos(p.yaw) * p.speed ];
-  p.gLoad = 0;
-  pathStamp = -Infinity;
 }
 
 function orbitCollision(o, start, delta) {
@@ -2967,18 +2902,6 @@ function flightDynamics(velocity, y, f, bank, dt, powered, braking, jumping = fa
   };
 }
 
-function rotateToward(v, f, maxAngle) {
-  let m = Math.hypot(...v);
-  if (m < 1e-9) return v;
-  let u = mul(v, 1 / m), d = clamp(dot(u, f), -1, 1), angle = Math.acos(d);
-  if (angle < 1e-7) return v;
-  let a = Math.min(angle, Math.max(0, maxAngle));
-  if (a === angle) return mul(f, m);
-  let tangent = sub(f, mul(u, d));
-  if (Math.hypot(...tangent) < 1e-7) tangent = cross(Math.abs(u[1]) > .9 ? [ 1, 0, 0 ] : [ 0, 1, 0 ], u);
-  return mul(add(mul(u, Math.cos(a)), mul(norm(tangent), Math.sin(a))), m);
-}
-
 function wrapAngle(a) {
   return Math.atan2(Math.sin(a), Math.cos(a));
 }
@@ -3015,11 +2938,6 @@ function touchLookStep(dt) {
 }
 
 function cameraStep(dt) {
-  if (Math.hypot(...camInput) > .04) {
-    camManual = true;
-    camYaw -= camInput[0] * dt * 2;
-    camPitch += camInput[1] * dt * 1.6;
-  }
   touchLookStep(dt);
   camYaw = wrapAngle(camYaw);
   camPitch = wrapAngle(camPitch);
@@ -3059,11 +2977,6 @@ function cameraLocalFrame(p) {
   }, 0, camRoll);
 }
 
-function cameraAngles(p) {
-  let a = cameraLocalFrame(p);
-  return [ Math.atan2(a.f[0], a.f[2]), Math.atan2(-a.f[1], Math.hypot(a.f[0], a.f[2])) ];
-}
-
 function cameraFollow(dt) {
   let p = player, goal = chaseGoal(p);
   if (!chaseFrame) chaseFrame = goal; else {
@@ -3077,7 +2990,7 @@ function cameraFollow(dt) {
       }
     }
   }
-  if (dragCam || touchLookBusy() || Math.hypot(...camInput) > .04) return;
+  if (dragCam || touchLookBusy()) return;
   let chase = cfg.velocityCamera && !cfg.worldCamera && !cfg.firstPerson && !p.grounded && !p.takeoff && !p.jumping;
   if (!cfg.autoCamera && (!chase || camManual)) return;
   let t = 1 - Math.exp(-dt * (chase ? cfg.cameraRecovery : 2.5)), targetYaw = cfg.worldCamera ? p.yaw : 0, targetPitch = cfg.worldCamera ? p.pitch + .22 : chase ? 0 : .22;
@@ -3548,51 +3461,6 @@ function physicsStep(dt){let p=player;if(orbitCruise){orbitCruiseStep(p,dt);retu
 }
 // Original articulated proxy; local geometry is transformed into flight orientation.
 
-function proxyPilotMesh(p){let v=[],ix=[];const frame=bodyFrame(p),forward=frame.f,right=frame.r,r=frame.r,u=frame.u;
-  let base = [ 0, 0, 0 ];
-  let transform = a => {
-    if (p.grounded) {
-      let gait = Math.sin(p.walkingPhase) * Math.min(1, p.speed / 3) * Math.max(0, -a[2] - .3) * Math.sign(a[0]);
-      return add(base, add(add(mul(right, a[0] * .42), mul([ 0, 1, 0 ], a[2] * .88)), mul(forward, a[1] + gait)));
-    }
-    return add(base, add(add(mul(r, a[0]), mul(u, a[1])), mul(forward,a[2]+.12)));
-  };
-  function tri(a, b, c, color) {
-    a = transform(a);
-    b = transform(b);
-    c = transform(c);
-    let n = norm(cross(sub(b, a), sub(c, a)));
-    let k = v.length / 9;
-    for (let q of [ a, b, c ]) v.push(...q, ...n, ...color);
-    ix.push(k, k + 1, k + 2);
-  }
-  function rod(a, b, radius, col) {
-    let d = norm(sub(b, a)), s = norm(cross(d, Math.abs(d[1]) > .9 ? [ 1, 0, 0 ] : [ 0, 1, 0 ])), t = cross(d, s);
-    for (let i = 0; i < 8; i++) {
-      let q = i * TAU / 8, q2 = (i + 1) * TAU / 8;
-      let o = add(mul(s, Math.cos(q) * radius), mul(t, Math.sin(q) * radius)), o2 = add(mul(s, Math.cos(q2) * radius), mul(t, Math.sin(q2) * radius));
-      let A = add(a, o), B = add(a, o2), C = add(b, o), D = add(b, o2);
-      tri(A, B, C, col);
-      tri(B, D, C, col);
-    }
-  }
-  let dark = [ .12, .16, .19 ], cream = [ .88, .88, .81 ], orange = [ .94, .38, .08 ];
-  let shoulder = [ 0, 0, .48 ], hip = [ 0, 0, -.35 ];
-  rod(shoulder, hip, .12, dark);
-  rod([ 0, 0, .55 ], [ 0, 0, .82 ], .15, cream);
-  for (let sign of [ -1, 1 ]) {
-    let a = [ sign * .19, 0, .42 ], b = [ sign * .62, -.015, .15 ], c = [ sign * .91, 0, -.12 ], h = [ sign * .14, 0, -.32 ], k = [ sign * .26, 0, -.78 ], f = [ sign * .31, 0, -1.06 ];
-    rod(a, b, .065, cream);
-    rod(b, c, .055, cream);
-    rod(h, k, .075, dark);
-    rod(k, f, .06, cream);
-    tri(a, c, h, orange);
-    tri(c, k, h, orange);
-    tri(h, k, [ 0, 0, -.45 ], orange);
-  }
-  tri([ -.26, 0, -.78 ], [ .26, 0, -.78 ], [ 0, 0, -.35 ], orange);
-  return upload(v, ix);
-}
 // Original model: Wingsuit Lowpoly by simon.nzc, CC BY 4.0.
 // Source https://sketchfab.com/3d-models/wingsuit-lowpoly-6ceb43dd3c674e9684fc11dc802c1021
 // Adapted from the supplied GLB: welded, sub-2mm quantized positions, original triangles/materials,
@@ -3819,10 +3687,6 @@ function pilotTransform(asset, p, pose) {
     P: P,
     orient: orient
   };
-}
-
-function pilotVertices(asset, p, pose) {
-  return pilotTransform(asset, p, pose).P;
 }
 
 function pilotVertexData(asset, p, pose) {
@@ -4887,143 +4751,10 @@ function gridColor(i) {
   if (!/^#[0-9a-f]{6}$/i.test(hex)) hex = defaults.gridHex[i];
   return [ 1, 3, 5 ].map(k => parseInt(hex.slice(k, k + 2), 16) / 255);
 }
-// Crossing times are actual distance divided by total 3-D speed; walking fallback at rest.
-
-function gridCrossingTime(i, speed) {
-  return gridSizes[i] / Math.max(2, Number.isFinite(speed) ? speed : 2);
-}
-
-function gridLogFraction(t,a,b){
-  if(!(b>a))return t>=b?1:0;
-  if(a<=0)return clamp((t-a)/(b-a),0,1);
-  return clamp(Math.log(Math.max(t,a)/a)/Math.log(b/a),0,1);
-}
-function gridSpeedFraction(i, speed) {
-  return 1 - gridLogFraction(gridCrossingTime(i, speed), cfg.gridTimeFullFast[i], cfg.gridTimeFullSlow[i]);
-}
-
-function gridSpeedOpacity(i, speed, mode = cfg.gridMode) {
-  const atMin=cfg.gridOpacityMax[i],atMax=cfg.gridOpacityMin[i],below=cfg.gridOpacityAbove[i],above=cfg.gridOpacityBelow[i],t=gridCrossingTime(i,speed);
-  const min=cfg.gridTimeFullFast[i],max=cfg.gridTimeFullSlow[i];
-  if(mode==="manual")return Math.max(atMin,atMax);
-  if(t<min)return mix(below,atMin,smooth(gridLogFraction(t,min*.5,min)));
-  if(t<=max)return mix(atMin,atMax,smooth(gridLogFraction(t,min,max)));
-  return mix(atMax,above,smooth(gridLogFraction(t,max,max*2)));
-}
-function gridRange(i, speed, mode = cfg.gridMode) {
-  if (mode === "smart") return gridDetailPreset().air;
-  return mode === "manual" ? cfg.ranges[i] : mix(cfg.gridRangeMin[i], cfg.ranges[i], gridSpeedFraction(i, speed));
-}
-// Smart grid. One continuous "scale" P (0 = 1 m, 1 = 10 m, ... 7 = 10,000 km)
-// decides which powers of ten are worth drawing:
-//  - motion: a scale whose cells stream past faster than gridFadeSpeed per
-//    second is noise, so it fades out (half faded exactly at that rate);
-//  - screen: a scale whose lines would sit closer than ~24 CSS px at the
-//    viewing distance is mush, so it fades out. For the ground grid the
-//    viewing distance includes height above ground.
-// The finest readable scale draws at max opacity, the next ones step down
-// toward min opacity, and anything past gridVisibleScales is not built at all.
-const GRID_DETAIL = {
-  low: { air: 4, ground: 6, budget: 6000 },
-  balanced: { air: 6, ground: 8, budget: 12000 },
-  high: { air: 9, ground: 12, budget: 22000 }
-};
-let gridSmart = null;
-function smartGridOn() {
-  return cfg.gridMode === "smart";
-}
-function gridDetailPreset() {
-  return GRID_DETAIL[cfg.gridDetail] || GRID_DETAIL.balanced;
-}
-function gridPixelScale() {
-  const w = Math.max(1, canvas.clientWidth), h = Math.max(1, canvas.clientHeight);
-  return h * .5 / Math.tan(horizontalToVerticalFov(cfg.fov, w / h) / 2);
-}
-function smartGridScale(speed, distance) {
-  const motion = Math.log10(Math.max(.01, speed) / Math.max(.1, cfg.gridFadeSpeed)) + .5;
-  const screen = Math.log10(Math.max(.01, distance) * 24 / Math.max(1, gridPixelScale()));
-  return clamp(Math.max(motion, screen), 0, gridSizes.length - 1);
-}
-function smartGridWeights(P) {
-  const n = clamp(Math.round(cfg.gridVisibleScales), 1, 4), hi = cfg.gridMaxOpacity, lo = Math.min(cfg.gridMinOpacity, hi);
-  return gridSizes.map((_, i) => {
-    const d = i - P, vis = smooth(d + 1) * (1 - smooth(d - (n - 1)));
-    return {
-      vis: vis,
-      opacity: vis * mix(hi, lo, n > 1 ? clamp(d / (n - 1), 0, 1) : 0),
-      // Labels only on the primary scale and the one above it.
-      label: vis * smooth((d + .5) / .5) * (1 - smooth(d - 1))
-    };
-  });
-}
-function updateSmartGrid(p) {
-  if (!smartGridOn() || !p) {
-    gridSmart = null;
-    return;
-  }
-  const speed = Number.isFinite(p.speed) ? p.speed : 0, cam = cfg.firstPerson ? 1 : Math.max(1, cfg.cameraDistance), agl = Math.max(0, p.y - groundHeight(p.x, p.z));
-  gridSmart = {
-    air: smartGridWeights(smartGridScale(speed, cam)),
-    ground: smartGridWeights(smartGridScale(speed, Math.hypot(agl, cam)))
-  };
-}
-function smartTier(ground, i) {
-  return gridSmart ? gridSmart[ground ? "ground" : "air"][i] : null;
-}
-function gridGroundTierEnabled(i) {
-  return smartGridOn() || cfg.gridGroundEnabled[i];
-}
-function gridGroundLabelTierEnabled(i) {
-  return smartGridOn() || cfg.gridGroundLabelEnabled[i];
-}
-function gridMasterOpacity() {
-  return smartGridOn() ? cfg.gridMaxOpacity : cfg.master;
-}
-
-function gridGeometryRange(i, speed, g, requested = gridRange(i, speed)) {
-  const buckets = [ 1, 2, 3, 4, 6, 8, 12, 16, 24, 36, 50, 75, 100 ], next = buckets.find(x => x >= requested) || 100, old = g?.geometryRange;
-  return old >= requested && old <= next * 1.5 ? old : next;
-}
-
 function parseGridHex(value) {
   let v = String(value).trim();
   if (!v.startsWith("#")) v = "#" + v;
   return /^#[0-9a-f]{6}$/i.test(v) ? v.toLowerCase() : null;
-}
-
-function gridWeights(speed) {
-  return gridSizes.map((_, i) => gridSpeedOpacity(i, speed));
-}
-
-function gridTierEnabled(i) {
-  return cfg.grid && (smartGridOn() || cfg.gridEnabled[i]) && gridSizes[i] / radius() <= Math.PI / 2;
-}
-
-function gridOpacity(i, speed) {
-  if (!gridTierEnabled(i)) return 0;
-  if (gridSmart) return gridSmart.air[i].opacity;
-  return clamp(gridSpeedOpacity(i, speed) * cfg.master, 0, 1);
-}
-
-function groundGridOpacity(i, speed) {
-  if (!gridTierEnabled(i) || !gridGroundTierEnabled(i)) return 0;
-  if (gridSmart) return gridSmart.ground[i].opacity;
-  const mode = cfg.gridGroundMode[i], motion = mode === "distance" ? 1 : clamp(gridSpeedOpacity(i, speed), 0, 1);
-  return clamp(cfg.gridGroundOpacity[i] * motion * cfg.master, 0, 1);
-}
-
-function groundGridRange(i, speed) {
-  if (smartGridOn()) return gridDetailPreset().ground;
-  return cfg.gridGroundMode[i] === "time" ? gridRange(i, speed) : cfg.gridGroundFar[i];
-}
-
-function groundGridNear(i) {
-  if (smartGridOn()) return gridDetailPreset().ground * .5;
-  return cfg.gridGroundMode[i] === "time" ? 0 : cfg.gridGroundNear[i];
-}
-
-function opticalGridFactor(i, px) {
-  return smooth((px - cfg.gridOpticalMinPx[i]) / Math.max(.001, cfg.gridOpticalFullPx[i] - cfg.gridOpticalMinPx[i])) * (1 - smooth((px - cfg.gridOpticalMaxPx[i] * .75) / Math.max(1, cfg.gridOpticalMaxPx[i] * .25)));
 }
 
 function makeProgram(v, f) {
@@ -5035,93 +4766,10 @@ function makeProgram(v, f) {
   return pr;
 }
 
-const gridVS = "precision " + precision + " float;attribute vec3 a;attribute vec3 b;attribute vec2 corner;attribute float priority;uniform mat4 rot;uniform mat4 proj;uniform vec2 viewport;uniform float thickness;uniform float minPixel;uniform float maxPixel;uniform float opacity;uniform float fadeRange;uniform vec3 playerRel;uniform vec3 tileRel;uniform vec4 higher;uniform vec4 higherExtra;varying vec3 rel;varying float alpha;void main(){vec3 A=a+tileRel,B=b+tileRel;vec4 va=rot*vec4(A,1.),vb=rot*vec4(B,1.);float nearZ=-.16;alpha=opacity*(1.-(priority>6.5?higherExtra.w:priority>5.5?higherExtra.z:priority>4.5?higherExtra.y:priority>3.5?higherExtra.x:priority>2.5?higher.w:priority>1.5?higher.z:priority>.5?higher.y:0.));vec3 ar=A-playerRel,br=B-A;float tNear=clamp(-dot(ar,br)/max(dot(br,br),.0000001),0.,1.);if(alpha<.002||length(ar+br*tNear)>=fadeRange||(va.z>nearZ&&vb.z>nearZ)){gl_Position=vec4(2.,2.,2.,1.);alpha=0.;rel=vec3(0.);return;}if(va.z>nearZ){float t=(nearZ-va.z)/(vb.z-va.z);va=mix(va,vb,t);A=mix(A,B,t);}if(vb.z>nearZ){float t=(nearZ-vb.z)/(va.z-vb.z);vb=mix(vb,va,t);B=mix(B,A,t);}vec4 ca=proj*va,cb=proj*vb;vec2 delta=(cb.xy/cb.w-ca.xy/ca.w)*viewport;float len=length(delta);vec2 n=len>.0001?vec2(-delta.y,delta.x)/len:vec2(0.,1.);vec4 c=mix(ca,cb,corner.x);float px=max(minPixel,thickness*proj[1][1]*viewport.y/(2.*c.w));if(maxPixel>0.)px=min(px,maxPixel);c.xy+=n*corner.y*px/viewport*c.w;gl_Position=c;rel=mix(A,B,corner.x)-playerRel;}";
 
-const gridFS = "precision " + precision + " float;uniform vec3 color;uniform float fadeRange;uniform float nearRange;varying vec3 rel;varying float alpha;void main(){float a=alpha*(1.-smoothstep(0.,1.,clamp((length(rel)-nearRange)/max(.001,fadeRange-nearRange),0.,1.)));if(a<.002)discard;gl_FragColor=vec4(color,a);}";
 // Reuse the existing scene depth, not CPU terrain rays or a second terrain draw.
 
 const groundDepthSupported = logDepth && precision === "highp" && !!gl.getExtension("WEBGL_depth_texture") && gl.getParameter(gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS) > 0;
-
-let groundDepthTarget = null, groundDepthCopy = null, groundDepthReady = false, groundDepthFailed = false;
-
-function beginGroundDepth(w, h, p) {
-  groundDepthReady = false;
-  // This extra full-screen pass is only worth paying for while ground labels can actually show.
-  const zooming = zoomPhase > 0 || !smartGridOn();
-  if (!groundDepthSupported || groundDepthFailed || !cfg.grid || !cfg.labels || !cfg.gridGroundLabels || gridMasterOpacity() <= 0 || !gridSizes.some((_, i) => gridLabelsVisible(i) && gridGroundLabelTierEnabled(i) && gridGroundTierEnabled(i) && (groundGridOpacity(i, p.speed) > .005 || cfg.gridOpticalGround[i] && zooming))) return;
-  if (!groundDepthCopy) {
-    try {
-      groundDepthCopy = locations(makeProgram(skyVS, cloudCompositeFS), [ "a" ], [ "cloudColor", "cloudDepth" ]);
-    } catch (e) {
-      groundDepthFailed = true;
-      console.warn("Ground-label depth copy unavailable", e);
-      return;
-    }
-  }
-  if (!groundDepthTarget || groundDepthTarget.w !== w || groundDepthTarget.h !== h) {
-    if (groundDepthTarget) {
-      gl.deleteTexture(groundDepthTarget.color);
-      gl.deleteTexture(groundDepthTarget.depth);
-      gl.deleteFramebuffer(groundDepthTarget.fb);
-      groundDepthTarget = null;
-    }
-    const fb = gl.createFramebuffer(), color = gl.createTexture(), depth = gl.createTexture();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-    gl.activeTexture(gl.TEXTURE0);
-    for (const [ tex, format, type, attachment ] of [ [ color, gl.RGBA, gl.UNSIGNED_BYTE, gl.COLOR_ATTACHMENT0 ], [ depth, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, gl.DEPTH_ATTACHMENT ] ]) {
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, format, w, h, 0, format, type, null);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, attachment, gl.TEXTURE_2D, tex, 0);
-    }
-    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.deleteTexture(color);
-      gl.deleteTexture(depth);
-      gl.deleteFramebuffer(fb);
-      groundDepthFailed = true;
-      return;
-    }
-    groundDepthTarget = {
-      fb: fb,
-      color: color,
-      depth: depth,
-      w: w,
-      h: h
-    };
-  }
-  gl.bindFramebuffer(gl.FRAMEBUFFER, groundDepthTarget.fb);
-  groundDepthReady = true;
-}
-
-function finishGroundDepth(w, h) {
-  if (!groundDepthReady) return;
-  const t = groundDepthTarget, c = groundDepthCopy;
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  gl.viewport(0, 0, w, h);
-  gl.disable(gl.BLEND);
-  gl.enable(gl.DEPTH_TEST);
-  gl.depthMask(true);
-  const old = gl.getParameter(gl.DEPTH_FUNC);
-  gl.depthFunc(gl.ALWAYS);
-  gl.useProgram(c.pr);
-  gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D, t.color);
-  gl.uniform1i(c.u.cloudColor, 0);
-  gl.activeTexture(gl.TEXTURE1);
-  gl.bindTexture(gl.TEXTURE_2D, t.depth);
-  gl.uniform1i(c.u.cloudDepth, 1);
-  gl.bindBuffer(gl.ARRAY_BUFFER, skyBuffer);
-  bindAttrs(c, [ [ "a", 2, 0 ] ], 8);
-  gl.drawArrays(gl.TRIANGLES, 0, 3);
-  unbindAttrs(c);
-  gl.depthFunc(old);
-  gl.activeTexture(gl.TEXTURE0);
-  gl.useProgram(prog);
-}
 
 const groundDepthGLSL = groundDepthSupported ? "uniform sampler2D groundSceneDepth;uniform float groundDepthEnabled;uniform float groundLogFar;bool groundSample(vec4 v,vec2 offset,float depth){vec4 q=proj*(v+vec4(offset,0.,0.));vec2 uv=q.xy/q.w*.5+.5;if(q.w<=0.||uv.x<0.||uv.x>1.||uv.y<0.||uv.y>1.)return false;return texture2D(groundSceneDepth,uv).r>=depth;}bool groundVisible(vec4 v,float actualSize,float halfWidth){float bias=clamp(-v.z*.00015,.15,3.);float depth=log2(max(1.,1.-v.z-bias))/groundLogFar;float x=halfWidth*actualSize*.85;float y=actualSize;return groundSample(v,vec2(0.),depth)||groundSample(v,vec2(0.,.32*y),depth)||groundSample(v,vec2(0.,.99*y),depth)||groundSample(v,vec2(-x,.99*y),depth)||groundSample(v,vec2(x,.99*y),depth)||groundSample(v,vec2(-x,.32*y),depth)||groundSample(v,vec2(x,.32*y),depth);}" : "";
 
@@ -5142,7 +4790,6 @@ function locations(pr, attributes, uniforms) {
   };
 }
 
-const gp = locations(makeProgram(gridVS, gridFS), [ "a", "b", "corner", "priority" ], [ "rot", "proj", "viewport", "thickness", "minPixel", "maxPixel", "fadeRange", "nearRange", "opacity", "playerRel", "tileRel", "higher", "higherExtra", "color" ]);
 
 const lp = locations(makeProgram(labelVS, labelFS), [ "center", "bounds", "uvRange", "secondary", "corner", "owners", "tangent" ], [ "tierOpacity[0]", "tierRange[0]", "rot", "proj", "playerRel", "tileRel", "size", "pixelScale", "maxPixels", "fadeRange", "nearRange", "opacity", "atlas", "color", "groundPass", "groundSceneDepth", "groundDepthEnabled", "groundLogFar" ]);
 
@@ -5231,340 +4878,7 @@ gl.bindBuffer(gl.ARRAY_BUFFER, gridCornerBuffer);
 
 gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(corners.flat()), gl.STATIC_DRAW);
 
-function gridStride(range) {
-  return range > 36 ? 10 : range > 24 ? 5 : range > 12 ? 2 : 1;
-}
-
-function gridLabelRadiusCells(stride, ground) {
-  return (ground ? 4 : 3) * stride;
-}
-
-function gridLabelsVisible(i) {
-  if (!cfg.labels) return false;
-  if (gridSmart) return gridSmart.air[i].label > .02 || gridSmart.ground[i].label > .02;
-  return smartGridOn() || cfg.gridLabels[i];
-}
-
-function gridLabelHeight(alt, surface) {
-  if (alt === 0) return surface <= .02 ? .15 : null;
-  return alt < surface ? null : alt;
-}
-
-function gridLabelKey(x, z, alt, ground) {
-  return (ground ? "g:" : "v:") + x + "," + z + (ground ? "" : "," + alt);
-}
-
-function labelOwnerMask(key, i, buffers = gridBuffers) {
-  let mask = 0;
-  for (let j = i + 1; j < buffers.length; j++) if (buffers[j].labelKeys.has(key)) mask += 2 ** j;
-  return mask;
-}
-
-function syncLabelOwners(buffers = gridBuffers) {
-  for (let i = 0; i < buffers.length; i++) {
-    let g = buffers[i];
-    if (!g.labelCount) continue;
-    let stamp = buffers.slice(i).map(b => b.labelRevision).join(",");
-    if (stamp === g.ownerStamp) continue;
-    g.ownerStamp = stamp;
-    let masks = new Float32Array(g.labelCount);
-    for (let group of g.labelGroups) masks.fill(labelOwnerMask(group.key, i, buffers), group.start, group.end);
-    gl.bindBuffer(gl.ARRAY_BUFFER, g.ownerBuffer);
-    gl.bufferData(gl.ARRAY_BUFFER, masks, gl.DYNAMIC_DRAW);
-  }
-}
-
-function formatGroundLabel(surface) {
-  return formatDistance(Math.max(0, Math.round(surface)));
-}
-function relativeGridText(delta) {
-  let metres = Math.round(delta) || 0;
-  return "(" + (metres > 0 ? "+" : "") + formatDistance(metres) + ")";
-}
-
-function gridAltitudeText(alt, ground = false) {
-  return {
-    height: ground ? formatGroundLabel(alt) : formatDistance(alt),
-    relative: relativeGridText(alt - spawnOrigin.y)
-  };
-}
-
 // Query the exact radial intersection with the currently rendered ground triangle.
-function gridSurfaceMesh(dir, fallbackSpacing=0){
-  const q=cubeUV(dir),R=radius();
-  let n=roots[q.face];
-  if(!n)return {height:terrainDir(dir,fallbackSpacing),spacing:Math.max(1,fallbackSpacing)};
-  while(splitKeys.has(n.key)){
-    const cs=children(n);
-    if(!cs.every(c=>chunks.has(c.key)))break;
-    const child=cs.find(c=>containsUV(c,q));if(!child)break;n=child;
-  }
-  const mesh=chunks.get(n.key),positions=mesh?.gridGroundPositions;
-  if(!positions)return {height:terrainDir(dir,fallbackSpacing),spacing:Math.max(1,fallbackSpacing)};
-  const steps=mesh.steps,w=steps+1,fx=clamp((q.u-n.u)/n.span*steps,0,steps-1e-8),fy=clamp((q.v-n.v)/n.span*steps,0,steps-1e-8),i=Math.floor(fx),j=Math.floor(fy),k=j*w+i;
-  const ids=fx-i+fy-j<=1?[k,k+1,k+w]:[k+w+1,k+w,k+1];
-  const get=id=>[positions[id*3],positions[id*3+1],positions[id*3+2]];
-  const a=get(ids[0]),b=get(ids[1]),c=get(ids[2]),normal=cross(sub(b,a),sub(c,a)),den=dot(normal,dir);
-  const height=Math.abs(den)>1e-15?dot(normal,add(a,mesh.origin))/den-R:terrainDir(dir,fallbackSpacing);
-  return {height:Number.isFinite(height)?height:terrainDir(dir,fallbackSpacing),spacing:Math.max(.05,R*n.span/steps)};
-}
-function buildGrid(i, p, g = gridBuffers[i], groundOnly = false, requested = gridRange(i, p.speed || 0), remote = false) {
-  let step = gridSizes[i], range = gridGeometryRange(i, p.speed || 0, g, requested), R = radius(), angular = step / R, stride = gridStride(range), anchor = Math.max(range <= 4 ? 2 : 4, stride), ix = angular >= .1 ? 0 : Math.round(p.x / step / anchor) * anchor, iy = groundOnly ? 0 : Math.round(p.y / step / anchor) * anchor, iz = angular >= .1 ? 0 : Math.round(p.z / step / anchor) * anchor, key = [ R, ix, iy, iz, range, groundOnly, remote, gridLabelsVisible(i), cfg.gridRelativeLabels, cfg.gridGroundLabels, cfg.gridGroundLabelEnabled[i], cfg.gridSurfaceLines, spawnOrigin.y, updateWorldKey() ].join(",");
-  const refreshSurface=groundOnly && g.surfaceRevision!==terrainGridRevision && performance.now()-(g.surfaceUpdated||0)>500;
-  if (g.key === key && !refreshSurface) return g;
-  if(groundOnly){g.surfaceRevision=terrainGridRevision;g.surfaceUpdated=performance.now();}
-  g.key = key;
-  g.geometryRange = range;
-  g.anchor = [ ix, iy, iz ];
-  g.origin = world([ ix * step, iy * step, iz * step ]);
-  let v = [], labels = [], layers = [];
-  g.labelGroups = [];
-  g.labelKeys = new Set();
-  g.labelRevision++;
-  if (angular > Math.PI / 2) {
-    g.count = 0;
-    g.labelCount = 0;
-    return g;
-  }
-  function point(x, y, z) {
-    return sub(world([ (ix + x) * step, (iy + y) * step, (iz + z) * step ]), g.origin);
-  }
-  function emit(A, B, pr) {
-    if (gridInstancing) v.push(...A, ...B, pr); else for (let c of corners) v.push(...A, ...B, ...c, pr);
-  }
-  function priority(a, b) {
-    for (let j = gridSizes.length - 1; j > i; j--) {
-      let q = gridSizes[j] / step;
-      if (a % q === 0 && b % q === 0) return j;
-    }
-    return 0;
-  }
-  function layer(sp, r, inner) {
-    let lon = Math.min(r, Math.max(1, Math.floor(Math.PI / angular))), lat = Math.min(r, Math.max(1, Math.floor(Math.PI / 2 / angular))), xs = [], zs = [], ys = [];
-    for (let x = Math.ceil(-lon / sp) * sp; x <= lon; x += sp) xs.push(x);
-    for (let z = Math.ceil(-lat / sp) * sp; z <= lat; z += sp) zs.push(z);
-    for (let y = Math.ceil(Math.max(-r, -iy) / sp) * sp; y <= r; y += sp) ys.push(y);
-    if (!xs.length || !zs.length || !ys.length) return;
-    let xl = xs[0], xh = xs.at(-1), zl = zs[0], zh = zs.at(-1), yl = ys[0], yh = ys.at(-1);
-    if (gridLabelsVisible(i) || groundOnly && cfg.gridSurfaceLines) layers.push({
-      sp: sp,
-      inner: inner,
-      xs: xs,
-      zs: zs,
-      ys: ys,
-      yl: yl,
-      yh: yh
-    });
-    if (groundOnly) return;
-    function radialLine(x, z, a, b) {
-      if (b > a) emit(point(x, a, z), point(x, b, z), priority(ix + x, iz + z));
-    }
-    function arc(x, y, z, a, b, axis, pr) {
-      if (b <= a) return;
-      // Keep chords short enough (about 0.11°) to hug the planet's curve, so
-      // long lines sit on the same shell as the cell frames instead of
-      // cutting hundreds of metres beneath it.
-      let n = Math.max(1, Math.min(256, Math.ceil((b - a) * angular / .002)));
-      for (let j = 0; j < n; j++) {
-        let q = mix(a, b, j / n), w = mix(a, b, (j + 1) / n);
-        emit(axis === 0 ? point(q, y, z) : point(x, y, q), axis === 0 ? point(w, y, z) : point(x, y, w), pr);
-      }
-    }
-    for (let x of xs) for (let z of zs) {
-      if (inner && Math.abs(x) <= inner && Math.abs(z) <= inner) {
-        radialLine(x, z, yl, Math.min(-inner, yh));
-        radialLine(x, z, Math.max(inner, yl), yh);
-      } else radialLine(x, z, yl, yh);
-    }
-    for (let y of ys) {
-      for (let z of zs) {
-        let pr = priority(iy + y, iz + z);
-        if (inner && Math.abs(y) <= inner && Math.abs(z) <= inner) {
-          arc(0, y, z, xl, Math.min(-inner, xh), 0, pr);
-          arc(0, y, z, Math.max(inner, xl), xh, 0, pr);
-        } else arc(0, y, z, xl, xh, 0, pr);
-      }
-      for (let x of xs) {
-        let pr = priority(ix + x, iy + y);
-        if (inner && Math.abs(y) <= inner && Math.abs(x) <= inner) {
-          arc(x, y, 0, zl, Math.min(-inner, zh), 1, pr);
-          arc(x, y, 0, Math.max(inner, zl), zh, 1, pr);
-        } else arc(x, y, 0, zl, zh, 1, pr);
-      }
-    }
-  }
-  let outer = Math.ceil((range + anchor + 1) / stride) * stride, inner = stride > 1 ? stride : 0;
-  if (inner) layer(1, inner, 0);
-  layer(stride, outer, inner);
-  // Continuous terrain-projected lines use the same geometry, width and opacity.
-  g.surfaceSegments = 0;
-  const surfaceSamples = new Map();
-  if (groundOnly && cfg.gridSurfaceLines && !gridPaintAvailable) {
-    let edges = new Set(), samples = surfaceSamples;
-    function surfaceSample(x, z) {
-      let key = x + "," + z, s = samples.get(key);
-      if (!s) {
-        let up = radial(x * step, z * step);
-        s = {
-          up: up,
-          ...gridSurfaceMesh(up, Math.max(0, step / 16))
-        };
-        samples.set(key, s);
-      }
-      return s;
-    }
-    function surfaceEdge(x, z, xx, zz, sp, yl, yh) {
-      let k = x + "," + z + ":" + xx + "," + zz;
-      if (edges.has(k)) return;
-      edges.add(k);
-      let minAlt = (iy + yl) * step, maxAlt = (iy + yh) * step, length = Math.hypot(xx - x, zz - z) * step;
-      // No possible intersection when the whole layer is above the terrain.
-      // Ground projection does not use the airborne altitude window.
-      const pr=x===xx?priority(ix+x,0):priority(iz+z,0);
-      const sample=t=>{
-        const q=surfaceSample(ix+mix(x,xx,t),iz+mix(z,zz,t));
-        const lift=Math.max(.08,Math.min(2,q.spacing*.001));
-        return {pos:sub(mul(q.up,R+q.height+lift),g.origin),spacing:q.spacing};
-      };
-      const budget=smartGridOn()?(mobile?Math.min(9000,gridDetailPreset().budget):gridDetailPreset().budget):mobile?9000:22000;
-      function refine(a,A,b,B,depth){
-        const mid=(a+b)*.5,M=sample(mid),span=Math.hypot(...sub(B.pos,A.pos));
-        const error=Math.hypot(...sub(M.pos,mul(add(A.pos,B.pos),.5)));
-        const spacing=Math.min(A.spacing,B.spacing,M.spacing);
-        if(depth<8 && g.surfaceSegments<budget && (span>Math.max(.3,spacing*.65) || error>Math.max(.045,spacing*.002))){
-          refine(a,A,mid,M,depth+1);refine(mid,M,b,B,depth+1);
-        }else{emit(A.pos,M.pos,pr);emit(M.pos,B.pos,pr);g.surfaceSegments+=2;}
-      }
-      const pieces=Math.max(1,Math.min(32,Math.ceil(length/R/.018)));
-      let A=sample(0);
-      for(let j=0;j<pieces;j++){const B=sample((j+1)/pieces);refine(j/pieces,A,(j+1)/pieces,B,0);A=B;}
-    }
-    for (let {
-      sp,
-      inner,
-      xs,
-      zs,
-      yl,
-      yh
-    } of layers) {
-      let lx = xs.filter(x => Math.abs(x) <= Math.min(outer, Math.max(12 * sp, Math.ceil((range + anchor + 1) / sp) * sp))), lz = zs.filter(z => Math.abs(z) <= Math.min(outer, Math.max(12 * sp, Math.ceil((range + anchor + 1) / sp) * sp)));
-      for (let x of lx) for (let n = 1; n < lz.length; n++) {
-        let z = lz[n - 1], zz = lz[n];
-        if (inner && Math.abs(x) <= inner && Math.abs(z) < inner && Math.abs(zz) <= inner) continue;
-        surfaceEdge(x, z, x, zz, sp, yl, yh);
-      }
-      for (let z of lz) for (let n = 1; n < lx.length; n++) {
-        let x = lx[n - 1], xx = lx[n];
-        if (inner && Math.abs(z) <= inner && Math.abs(x) < inner && Math.abs(xx) <= inner) continue;
-        surfaceEdge(x, z, xx, z, sp, yl, yh);
-      }
-    }
-  }
-  if (gridLabelsVisible(i) && (!groundOnly || cfg.gridGroundLabels && gridGroundLabelTierEnabled(i))) {
-    let layouts = new Map(), columns = new Map();
-    for (let {
-      sp,
-      inner,
-      xs,
-      zs,
-      ys,
-      yl,
-      yh
-    } of layers) for (let x of xs) for (let z of zs) {
-      const labelExtent = gridLabelRadiusCells(sp, groundOnly) + Math.ceil(anchor / 2) + sp;
-      if (Math.abs(x) > labelExtent || Math.abs(z) > labelExtent) continue;
-      let colKey = x + "," + z, col = columns.get(colKey);
-      if (!col) {
-        let xx = (ix + x) * step, zz = (iz + z) * step, B = basis(xx, zz);
-        col = {
-          xx: xx,
-          zz: zz,
-          B: B,
-          surface: groundOnly ? gridSurfaceMesh(B[1],step/16).height : terrainDir(B[1]),
-          levels: new Set(),
-          ground: false
-        };
-        columns.set(colKey, col);
-      }
-      let sy = col.surface / step - iy, split = inner && Math.abs(x) <= inner && Math.abs(z) <= inner;
-      if (groundOnly && (!split || Math.abs(x) >= inner || Math.abs(z) >= inner)) col.ground = true;
-      if (groundOnly) continue;
-      for (let y of ys) {
-        if (Math.abs(y) > labelExtent || y <= yl || y >= yh || x === xs[0] || x === xs.at(-1) || z === zs[0] || z === zs.at(-1) || split && Math.abs(y) <= inner) continue;
-        col.levels.add((iy + y) * step);
-      }
-    }
-    function textLayout(str) {
-      let l = layouts.get(str);
-      if (!l) {
-        l = gridTextLayout(str);
-        layouts.set(str, l);
-      }
-      return l;
-    }
-    // One camera-facing pair per vertex. Instancing stores a single record
-    // per glyph, with the six quad vertices supplied by the shared corner buffer.
-    const labelFloats = gridInstancing ? 13 : 15;
-    function emitLabel(c, str, scale, baseline, secondary, ground = false, halfWidth = 0, tangent = [0,0,0]) {
-      for (let {
-        left,
-        right,
-        uv0,
-        uv1
-      } of textLayout(str)) {
-        let record = [ ...c, left * scale, right * scale, baseline - .5 * scale, baseline + .5 * scale, uv0, uv1, secondary + (ground ? 2 + 4 * Math.ceil(halfWidth * 16) : 0), ...tangent ];
-        if (gridInstancing) labels.push(...record); else for (let q of corners) labels.push(...record, ...q);
-      }
-    }
-    function labelAt(col, h, alt, ground = false) {
-      let {
-        xx,
-        zz,
-        B
-      } = col, c = sub(mul(B[1], R + h), g.origin);
-      if (!groundOnly && Math.hypot(...c) > (range + anchor + 1) * step * 2.2) return;
-      let key = gridLabelKey(xx, zz, alt, ground), start = labels.length / labelFloats, coords = gridAltitudeText(alt, ground);
-      // Airborne: the vertex is exactly in the gap between absolute and
-      // relative text. Ground contact: keep both rows above the terrain so
-      // the relative row cannot be buried, with a small visible stub beneath.
-      let mainY = ground ? cfg.gridRelativeLabels ? .99 : .62 : .58, relativeY = ground ? .31 : -.33;
-      const halfWidth = ground ? Math.max(ctx.measureText(coords.height).width, cfg.gridRelativeLabels ? ctx.measureText(coords.relative).width * .5 : 0) / 128 : 0;
-      emitLabel(c, coords.height, 1, mainY, 0, ground, halfWidth);
-      if (cfg.gridRelativeLabels) emitLabel(c, coords.relative, .5, relativeY, 1, ground, halfWidth);
-      if (labels.length / labelFloats > start) {
-        g.labelKeys.add(key);
-        g.labelGroups.push({
-          key: key,
-          start: start,
-          end: labels.length / labelFloats,
-          ground: ground,
-          alt: alt,
-          xx: xx,
-          zz: zz,
-          coords: coords
-        });
-      }
-    }
-    for (let col of columns.values()) {
-      let surface = col.surface, groundMetres = Math.round(surface), ground = groundOnly && cfg.gridGroundLabels && gridGroundLabelTierEnabled(i) && col.ground;
-      if (ground) labelAt(col, surface + .06, groundMetres, true);
-      for (let alt of col.levels) {
-        if (alt < surface || alt === 0 && surface > .02 || ground && Math.abs(alt - surface) < .5) continue;
-        if (alt === 0) continue;
-        labelAt(col, alt, alt);
-      }
-    }
-  }
-  gl.bindBuffer(gl.ARRAY_BUFFER, g.line);
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.DYNAMIC_DRAW);
-  g.count = gridInstancing ? v.length / 7 * 6 : v.length / 9;
-  gl.bindBuffer(gl.ARRAY_BUFFER, g.label);
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(labels), gl.DYNAMIC_DRAW);
-  g.labelCount = labels.length / (gridInstancing ? 13 : 15);
-  g.stride = stride;
-  return g;
-}
-
 function bindAttrs(l, defs, stride) {
   for (let [ name, size, offset ] of defs) {
     let n = l.a[name];
@@ -5815,271 +5129,10 @@ function drawNest(nest, p, eye, rot, proj, w, h) {
   gl.useProgram(prog);
 }
 
-let gridViewFocus = null, gridFocusStamp = -Infinity, gridFocusEye = null, gridFocusDir = null, gridFocusKey = "";
 
-function gridRayGround(eye, dir) {
-  const R = radius(), outer = R + Math.max(0, cfg.maxHeight) + 2, b = dot(eye, dir), r2 = dot(eye, eye), disc = b * b - r2 + outer * outer;
-  if (disc < 0) return null;
-  let lo = Math.max(.2, -b - Math.sqrt(disc)), hi = -b + Math.sqrt(disc);
-  if (hi < lo) return null;
-  const innerDisc = b * b - r2 + R * R;
-  if (innerDisc >= 0) {
-    let sea = -b - Math.sqrt(innerDisc);
-    if (sea > lo) hi = Math.min(hi, sea + 2);
-  }
-  const clearance = t => {
-    const q = add(eye, mul(dir, t)), len = Math.hypot(...q);
-    return len - R - terrainDir(mul(q, 1 / Math.max(1, len)));
-  };
-  let previous = lo, prev = clearance(lo);
-  if (prev <= 0) return add(eye, mul(dir, lo));
-  for (let k = 1; k <= 32; k++) {
-    const t = mix(lo, hi, k / 32), c = clearance(t);
-    if (c <= 0 && prev > 0) {
-      let a = previous, b = t;
-      for (let j = 0; j < 9; j++) {
-        const m = (a + b) * .5;
-        if (clearance(m) > 0) a = m; else b = m;
-      }
-      return add(eye, mul(dir, (a + b) * .5));
-    }
-    previous = t;
-    prev = c;
-  }
-  return null;
-}
-
-function gridFocus(eye, rot, p, zoom) {
-  if (zoom < 1.03) {
-    gridFocusEye = null;
-    return null;
-  }
-  const now = performance.now(), dir = norm([ -rot[2], -rot[6], -rot[10] ]), key = updateWorldKey();
-  if (!gridFocusEye || key !== gridFocusKey || now - gridFocusStamp > 200 && (Math.hypot(...sub(eye, gridFocusEye)) > 2 || dot(dir, gridFocusDir) < .99995) || now - gridFocusStamp > 800) {
-    gridFocusStamp = now;
-    gridFocusEye = eye.slice();
-    gridFocusDir = dir;
-    gridFocusKey = key;
-    gridViewFocus = gridRayGround(eye, dir);
-  }
-  const hit = gridViewFocus, dist = hit ? Math.hypot(...sub(hit, eye)) : Math.max(50, Math.min(1e6, Math.max(2, p.speed) * 5 * zoom));
-  return {
-    hit: hit,
-    dist: dist,
-    dir: dir,
-    sky: add(eye, mul(dir, hit ? Math.max(1, dist * .85) : dist))
-  };
-}
-
-function drawGrid(p, eye, rot, proj, w, h, zoom = 1) {
-  if (!cfg.grid || gridMasterOpacity() <= 0) return;
-  const pr = sub(world([ p.x, p.y, p.z ]), eye), pixelScale = proj[5] * h * .5, cssScale = pixelScale / Math.max(1, h / Math.max(1, canvas.clientHeight)), focus = gridFocus(eye, rot, p, zoom), worldKey = updateWorldKey(), groundH = groundHeight(p.x, p.z), entries = [];
-  let nearbyGroundMax = groundH, nearbyGroundMin = groundH;
-  const terrainProbe = Math.min(100, Math.max(3, Math.abs(p.y - groundH) * .4));
-  if (Math.abs(p.y - groundH) > 3) {
-    for (const [ dx, dz ] of [ [ terrainProbe, 0 ], [ -terrainProbe, 0 ], [ 0, terrainProbe ], [ 0, -terrainProbe ] ]) {
-      const q = chartMove(p.x, p.z, dx, dz), h = groundHeight(q[0], q[1]);
-      nearbyGroundMax = Math.max(nearbyGroundMax, h);
-      nearbyGroundMin = Math.min(nearbyGroundMin, h);
-    }
-  }
-  const groundClearance = Math.max(0, p.y - nearbyGroundMax, nearbyGroundMin - p.y);
-  let remoteBuilds = 0, groundBuilds = 0;
-  function addEntry(i, buffers, center, ground, opacity, near, far, requested, remote = false) {
-    if (opacity < .005 || !(far > 0) || !gridTierEnabled(i)) return;
-    const g = buffers[i], step = gridSizes[i], q = {
-      x: center.x,
-      y: center.y,
-      z: center.z,
-      speed: p.speed
-    };
-    let rebuild = true;
-    if (remote || ground) {
-      const a = g.anchor, range = gridGeometryRange(i, p.speed, g, requested), stride = gridStride(range), anchor = Math.max(range <= 4 ? 2 : 4, stride), ix = step / radius() >= .1 ? 0 : Math.round(q.x / step / anchor) * anchor, iy = ground ? 0 : Math.round(q.y / step / anchor) * anchor, iz = step / radius() >= .1 ? 0 : Math.round(q.z / step / anchor) * anchor;
-      if (!a || a[0] !== ix || a[1] !== iy || a[2] !== iz || g.geometryRange !== range || !g.key || !g.key.endsWith(worldKey) || (ground && g.surfaceRevision!==terrainGridRevision && performance.now()-(g.surfaceUpdated||0)>500)) {
-        if (remote) {
-          if (remoteBuilds >= 2) rebuild = false;
-          else remoteBuilds++;
-        } else {
-          if (groundBuilds >= 1) rebuild = false;
-          else groundBuilds++;
-        }
-      }
-    }
-    if (rebuild) buildGrid(i, q, g, ground, requested, remote);
-    else if (!g.key || !g.key.endsWith(worldKey) || !g.anchor) return;
-    entries.push({
-      i: i,
-      g: g,
-      buffers: buffers,
-      ground: ground,
-      opacity: opacity,
-      near: near * step,
-      far: far * step,
-      rel: remote ? sub(world([ center.x, center.y, center.z ]), eye) : pr,
-      remote: remote
-    });
-  }
-  for (let i = 0; i < gridSizes.length; i++) {
-    if (!gridTierEnabled(i)) continue;
-    const step = gridSizes[i], air = gridOpacity(i, p.speed), ground = groundGridOpacity(i, p.speed), ar = gridRange(i, p.speed), gr = groundGridRange(i, p.speed);
-    addEntry(i, gridBuffers, p, false, air, 0, ar, ar);
-    if ((cfg.gridSurfaceLines && !gridPaintAvailable || cfg.labels && cfg.gridGroundLabels && gridGroundLabelTierEnabled(i)) && Math.max(0, p.y - cfg.maxHeight) <= gr * step && groundClearance <= gr * step * 2.5) addEntry(i, groundGridBuffers, {
-      x: p.x,
-      y: groundH,
-      z: p.z
-    }, true, ground, groundGridNear(i), gr, Math.min(100, gr));
-    if (!focus) continue;
-    const strength = smooth((zoom - 1) / 2), px = cssScale * step / Math.max(.2, focus.dist), opt = opticalGridFactor(i, px) * strength;
-    if (opt < .015) continue;
-    const smart = smartGridOn(), airMotion = cfg.gridOpticalOverride[i] ? smart ? cfg.gridMaxOpacity : Math.max(cfg.gridOpacityMin[i], cfg.gridOpacityMax[i]) * cfg.master : air, groundMotion = cfg.gridOpticalOverride[i] ? smart ? cfg.gridMaxOpacity : cfg.gridGroundOpacity[i] * cfg.master : ground;
-    if (cfg.gridOpticalAir[i] && (focus.dist > ar * step * .9 || air < .005)) {
-      const c = chart(focus.sky);
-      if (c[1] > 0) addEntry(i, zoomAirBuffers, {
-        x: c[0],
-        y: c[1],
-        z: c[2]
-      }, false, airMotion * opt, 1, 4, 4, true);
-    }
-    if (focus.hit && cfg.gridOpticalGround[i] && gridGroundTierEnabled(i) && (cfg.gridSurfaceLines && !gridPaintAvailable || cfg.labels && cfg.gridGroundLabels && gridGroundLabelTierEnabled(i)) && (focus.dist > gr * step * .9 || ground < .005)) {
-      const c = chart(focus.hit);
-      addEntry(i, zoomGroundBuffers, {
-        x: c[0],
-        y: c[1],
-        z: c[2]
-      }, true, groundMotion * opt, 1, 4, 4, true);
-    }
-  }
-  gl.enable(gl.BLEND);
-  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-  gl.depthMask(false);
-  function labelFar(entry) {
-    const step = gridSizes[entry.i], stride = entry.g.stride || 1;
-    return Math.min(entry.far, gridLabelRadiusCells(stride, entry.ground) * step);
-  }
-  function tierWeights(entry) {
-    return gridSizes.map((_, j) => entries.find(e => e.buffers === entry.buffers && e.i === j)?.opacity || 0);
-  }
-  for (const e of entries) {
-    const {
-      i,
-      g
-    } = e;
-    if (!g.count) continue;
-    const tile = sub(g.origin, eye);
-    gl.useProgram(gp.pr);
-    if (logDepth) gl.uniform1f(gp.u.logFar, depthFactor);
-    gl.uniformMatrix4fv(gp.u.rot, false, rot);
-    gl.uniformMatrix4fv(gp.u.proj, false, proj);
-    gl.uniform2f(gp.u.viewport, w, h);
-    gl.uniform1f(gp.u.thickness, cfg.widths[i]);
-    gl.uniform1f(gp.u.minPixel, cfg.pixels[i] * (w / Math.max(1, canvas.clientWidth)));
-    gl.uniform1f(gp.u.maxPixel, cfg.maxPixels[i] * (w / Math.max(1, canvas.clientWidth)));
-    gl.uniform1f(gp.u.fadeRange, e.far);
-    gl.uniform1f(gp.u.nearRange, e.near);
-    gl.uniform1f(gp.u.opacity, e.opacity);
-    gl.uniform3fv(gp.u.playerRel, e.rel);
-    gl.uniform3fv(gp.u.tileRel, tile);
-    let higher = tierWeights(e).map((v, j) => j > i ? gridSmart && !e.remote ? v > .005 ? smartTier(e.ground, j).vis : 0 : clamp(v / Math.max(.001, cfg.master), 0, 1) : 0);
-    gl.uniform4fv(gp.u.higher, higher.slice(0, 4));
-    gl.uniform4fv(gp.u.higherExtra, higher.slice(4, 8));
-    gl.uniform3fv(gp.u.color, gridColor(i));
-    gl.bindBuffer(gl.ARRAY_BUFFER, g.line);
-    if (gridInstancing) {
-      let attrs = [ [ "a", 3, 0 ], [ "b", 3, 12 ], [ "priority", 1, 24 ] ];
-      bindAttrs(gp, attrs, 28);
-      for (let [ name ] of attrs) gridInstancing.vertexAttribDivisorANGLE(gp.a[name], 1);
-      gl.bindBuffer(gl.ARRAY_BUFFER, gridCornerBuffer);
-      bindAttrs(gp, [ [ "corner", 2, 0 ] ], 8);
-      gridInstancing.drawArraysInstancedANGLE(gl.TRIANGLES, 0, 6, g.count / 6);
-      for (let [ name ] of attrs) gridInstancing.vertexAttribDivisorANGLE(gp.a[name], 0);
-    } else {
-      bindAttrs(gp, [ [ "a", 3, 0 ], [ "b", 3, 12 ], [ "corner", 2, 24 ], [ "priority", 1, 32 ] ], 36);
-      gl.drawArrays(gl.TRIANGLES, 0, g.count);
-    }
-    unbindAttrs(gp);
-  }
-  if (cfg.labels) {
-    for (const buffers of [ gridBuffers, groundGridBuffers, zoomAirBuffers, zoomGroundBuffers ]) if (entries.some(e => e.buffers === buffers)) syncLabelOwners(buffers);
-    gl.useProgram(lp.pr);
-    if (logDepth) gl.uniform1f(lp.u.logFar, depthFactor);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, labelAtlas);
-    gl.uniform1i(lp.u.atlas, 0);
-    if (groundDepthSupported) {
-      gl.activeTexture(gl.TEXTURE2);
-      gl.bindTexture(gl.TEXTURE_2D, groundDepthReady ? groundDepthTarget.depth : labelAtlas);
-      gl.uniform1i(lp.u.groundSceneDepth, 2);
-      gl.uniform1f(lp.u.groundDepthEnabled, groundDepthReady ? 1 : 0);
-      gl.uniform1f(lp.u.groundLogFar, depthFactor);
-      gl.activeTexture(gl.TEXTURE0);
-    }
-    gl.uniformMatrix4fv(lp.u.rot, false, rot);
-    gl.uniformMatrix4fv(lp.u.proj, false, proj);
-    gl.uniform1f(lp.u.pixelScale, pixelScale);
-    gl.uniform1f(lp.u.maxPixels, cfg.labelMaxPixels * h / Math.max(1, canvas.clientHeight));
-    const depthWasEnabled = gl.isEnabled(gl.DEPTH_TEST), previousDepthFunc = gl.getParameter(gl.DEPTH_FUNC);
-    for (let pass = 1; pass >= 0; pass--) {
-      if (pass === 1) {
-        if (groundDepthReady) gl.disable(gl.DEPTH_TEST); else gl.enable(gl.DEPTH_TEST);
-        gl.depthMask(false);
-      } else {
-        gl.enable(gl.DEPTH_TEST);
-        gl.depthFunc(gl.LEQUAL);
-        gl.depthMask(true);
-      }
-      gl.uniform1f(lp.u.groundPass, pass);
-      for (const e of entries) {
-        const {
-          i,
-          g
-        } = e;
-        if (Number(e.ground) !== pass || !g.labelCount || !gridLabelsVisible(i)) continue;
-        const smartLabel = gridSmart && !e.remote ? smartTier(e.ground, i).label / Math.max(.001, smartTier(e.ground, i).vis) : 1, opacity = clamp(e.opacity * smartLabel * cfg.labelOpacityMultiplier, 0, 1);
-        if (opacity < .003) continue;
-        gl.uniform1fv(lp.u["tierOpacity[0]"], tierWeights(e).map((v, j) => gridLabelsVisible(j) ? clamp(v * cfg.labelOpacityMultiplier, 0, 1) : 0));
-        gl.uniform1fv(lp.u["tierRange[0]"], gridSizes.map((step, j) => (()=>{const q=entries.find(q => q.buffers === e.buffers && q.i === j);return q ? labelFar(q) : step})()));
-        gl.uniform3fv(lp.u.playerRel, e.rel);
-        gl.uniform3fv(lp.u.tileRel, sub(g.origin, eye));
-        gl.uniform1f(lp.u.size, gridSizes[i] * .075);
-        const labelRange = labelFar(e);
-        gl.uniform1f(lp.u.fadeRange, labelRange);
-        gl.uniform1f(lp.u.nearRange, Math.min(e.near, labelRange * .35));
-        gl.uniform1f(lp.u.opacity, opacity);
-        gl.uniform3fv(lp.u.color, gridColor(i));
-        gl.bindBuffer(gl.ARRAY_BUFFER, g.label);
-        let attrs = [ [ "center", 3, 0 ], [ "bounds", 4, 12 ], [ "uvRange", 2, 28 ], [ "secondary", 1, 36 ], [ "tangent", 3, 40 ] ];
-        if (gridInstancing) {
-          bindAttrs(lp, attrs, 52);
-          for (let [ name ] of attrs) gridInstancing.vertexAttribDivisorANGLE(lp.a[name], 1);
-          gl.bindBuffer(gl.ARRAY_BUFFER, g.ownerBuffer);
-          bindAttrs(lp, [ [ "owners", 1, 0 ] ], 4);
-          gridInstancing.vertexAttribDivisorANGLE(lp.a.owners, 1);
-          gl.bindBuffer(gl.ARRAY_BUFFER, gridCornerBuffer);
-          bindAttrs(lp, [ [ "corner", 2, 0 ] ], 8);
-          gridInstancing.drawArraysInstancedANGLE(gl.TRIANGLES, 0, 6, g.labelCount);
-          for (let [ name ] of attrs) gridInstancing.vertexAttribDivisorANGLE(lp.a[name], 0);
-          gridInstancing.vertexAttribDivisorANGLE(lp.a.owners, 0);
-        } else {
-          bindAttrs(lp, [ ...attrs, [ "corner", 2, 52 ] ], 60);
-          gl.bindBuffer(gl.ARRAY_BUFFER, g.ownerBuffer);
-          bindAttrs(lp, [ [ "owners", 1, 0 ] ], 4);
-          gl.drawArrays(gl.TRIANGLES, 0, g.labelCount);
-        }
-        unbindAttrs(lp);
-      }
-    }
-    gl.depthFunc(previousDepthFunc);
-    if (depthWasEnabled) gl.enable(gl.DEPTH_TEST); else gl.disable(gl.DEPTH_TEST);
-  }
-  gl.depthMask(true);
-  gl.disable(gl.BLEND);
-  gl.useProgram(prog);
-}
 // Prediction assumes the current body heading, pitch and booster state are held.
 // It reuses drag, gravity, steering authority and turn-load limits from the live integrator.
 
-const pathBuffer = gl.createBuffer();
 
 let tapeRunStart = null;
 
@@ -6090,9 +5143,6 @@ let prediction = {
   distance: 0
 }, pathStamp = -Infinity, pathKey = "", pathComputeMs = 0, pathRefreshCount = 0;
 
-function predictVelocity(v, y, f, dt, powered, stalled, braking = false, bank = 0) {
-  return flightDynamics(v, y, f, bank, dt, powered, braking, false).v;
-}
 // Predict sustained current controls, using the same substep forces, world-frame
 // transport and terrain intersection as the live simulation. No hidden neutral trim.
 // Posture mode evaluates the current actual suit frame, not another 90 seconds of rotating it.
@@ -6241,7 +5291,7 @@ function refreshPrediction(p) {
     return;
   }
   if (tapeRunStart === null || p.distance < tapeRunStart) tapeRunStart = p.distance;
-  let now = performance.now(), powered = boostOn(), braking = brakeOn(), controls = flightControls(), posture = forecastFixedBody(p, powered, controls, cfg.predictionMode), frame = bodyFrame(p), key = [ cfg.predictionMode, ...[ ...frame.f, ...frame.r ].map(v => Math.round(v * 100)), ...p.vel.map(v => Math.round(v * 2)), cfg.flightRecovery,Math.round((p.flightControl?.pitchRate||0)*100),Math.round((p.flightControl?.rollRate||0)*100),Math.round((p.flightControl?.yawRate||0)*100),Math.round((p.rangeTrim||0)*10),Math.round(controls.turn*50), Math.round(controls.dive * 50), !!orbitLock, orbitLock?.alt, powered, braking, cfg.brakeStrength, cfg.brakeThrottle, cfg.predictionSeconds, cfg.terminalMode, gravityConfigKey(), cfg.turnRealism, cfg.terminal, cfg.multiplier, cfg.boost, cfg.throttle, cfg.aeroCalibration, cfg.pilotMass, cfg.wingArea, cfg.wingIncidence, cfg.stallAngle, cfg.liftSlope, cfg.parasiteDrag, cfg.inducedDrag, cfg.dragRealism, cfg.brakeMode, cfg.brakeFlare, cfg.maxG, cfg.stallAuto, cfg.pitchRate, cfg.rollRate, cfg.coordination, cfg.passiveTumble, cfg.glideTrim, cfg.normalBankLimit, cfg.acroLiftReserve, cfg.airflowAlignment, cfg.autoBankRecovery, cfg.neutralPathHold, !!p.takeoff ].join(",");
+  let now = performance.now(), powered = boostOn(), braking = brakeOn(), controls = flightControls(), posture = forecastFixedBody(p, powered, controls, cfg.predictionMode), frame = bodyFrame(p), key = [ cfg.predictionMode, ...[ ...frame.f, ...frame.r ].map(v => Math.round(v * 100)), ...p.vel.map(v => Math.round(v * 2)), Math.round((p.flightControl?.pitchRate||0)*100),Math.round((p.flightControl?.rollRate||0)*100),Math.round((p.flightControl?.yawRate||0)*100),Math.round((p.rangeTrim||0)*10),Math.round(controls.turn*50), Math.round(controls.dive * 50), !!orbitLock, orbitLock?.alt, powered, braking, cfg.brakeStrength, cfg.brakeThrottle, cfg.predictionSeconds, cfg.terminalMode, gravityConfigKey(), cfg.airDensity0, cfg.airScaleHeight, cfg.boost, cfg.throttle, cfg.pilotMass, cfg.wingArea, cfg.pilotScale, cfg.flightInputTime, cfg.bankMode, cfg.bankLimit, cfg.turnCoordination, cfg.brakeMode, cfg.brakeDrag, !!p.takeoff ].join(",");
   let inputEdge = !prediction.controls || prediction.posture !== posture || powered !== prediction.powered || braking !== prediction.braking || controls.dive !== prediction.controls.dive && (controls.dive === 0 || Math.abs(controls.dive) === 1 || prediction.controls.dive === 0) || controls.turn !== prediction.controls.turn && (controls.turn === 0 || Math.abs(controls.turn) === 1 || prediction.controls.turn === 0);
   let changed = key !== pathKey, interval = Math.max(changed ? mobile ? 25 : 16 : mobile ? 60 : 33, pathComputeMs * (mobile ? 2.5 : 1.6));
   if (!inputEdge && now - pathStamp < interval) return;
@@ -6267,57 +5317,7 @@ function refreshPrediction(p) {
 // Exact metric milestones use the current grid palette. Split long prediction
 // segments at each milestone so even an entire skipped decade is represented.
 
-function predictionDistanceColor(distance, palette = gridSizes.map((_, i) => gridColor(i))) {
-  if (distance <= gridSizes[0]) return palette[0].slice();
-  for (let i = 1; i < gridSizes.length; i++) {
-    let end = gridSizes[i];
-    if (distance <= end) {
-      let t = (distance - gridSizes[i - 1]) / (end - gridSizes[i - 1]);
-      return palette[i - 1].map((v, j) => mix(v, palette[i][j], t));
-    }
-  }
-  return palette.at(-1).slice();
-}
-
-function predictionRope(points, origin, emit, palette = gridSizes.map((_, i) => gridColor(i))) {
-  let distance = 0;
-  for (let i = 1; i < points.length; i++) {
-    let a = i === 1 ? origin : points[i - 1], b = points[i], delta = sub(b, a), length = Math.hypot(...delta);
-    if (!(length > 0) || !Number.isFinite(length)) continue;
-    let end = distance + length, start = distance, from = a;
-    for (let stop of gridSizes) {
-      if (stop <= start || stop >= end) continue;
-      let to = add(a, mul(delta, (stop - distance) / length));
-      emit(from, to, predictionDistanceColor(start, palette), predictionDistanceColor(stop, palette));
-      from = to;
-      start = stop;
-    }
-    emit(from, b, predictionDistanceColor(start, palette), predictionDistanceColor(end, palette));
-    distance = end;
-  }
-  return distance;
-}
 // Exact cumulative arc-length marks on the predicted polyline.
-
-function tapeTier(m) {
-  if (m === 0) return 0;
-  let tier = 0;
-  while (tier < gridSizes.length - 1 && m % gridSizes[tier + 1] === 0) tier++;
-  return tier;
-}
-
-function tapePath(points, origin) {
-  if (points.length < 2) return [];
-  let nearest = Infinity, index = 0; // remove already passed forecast samples
-  for (let i = 0; i < Math.min(points.length - 1, 12); i++) {
-    let a = points[i], b = points[i + 1], d = sub(b, a), t = clamp(dot(sub(origin, a), d) / Math.max(1e-12, dot(d, d)), 0, 1), err = Math.hypot(...sub(origin, add(a, mul(d, t))));
-    if (err < nearest - 1e-6) {
-      nearest = err;
-      index = i + (t >= .999999 ? 1 : 0);
-    }
-  }
-  return [ origin, ...points.slice(index + 1) ];
-}
 
 function tapeSegments(points, times = null) {
   let out = [], distance = 0;
@@ -6399,46 +5399,8 @@ function clippedTape(segments, passed) {
   return points;
 }
 
-function tapeMarks(segments, shoulderRight, focal, eye, emit, width = 2.4, base = 0, passed = 0, opacity = null, perTierLimit = 320) {
-  if (!segments.length) return 0;
-  let total = segments.at(-1).end, count = 0, index = 0;
-  let minPixels = 2, eyeOffset = Math.hypot(...sub(segments[0].a, eye));
-  function mark(m, tier) {
-    let along = m - base;
-    while (index < segments.length - 1 && along > segments[index].end + 1e-8) index++;
-    let seg = segments[index], t = clamp((along - seg.start) / seg.len, 0, 1), center = add(seg.a, mul(seg.delta, t)), tangent = norm(seg.delta), right = sub(shoulderRight, mul(tangent, dot(shoulderRight, tangent)));
-    if (Math.hypot(...right) < .001) {
-      let up = norm(center);
-      right = cross(up, tangent);
-      if (Math.hypot(...right) < .001) right = cross([ 1, 0, 0 ], tangent);
-      if (Math.hypot(...right) < .001) right = cross([ 0, 1, 0 ], tangent);
-    }
-    right = norm(right);
-    let half = width * .5, offset = mul(right, half);
-    emit(m, tier, sub(center, offset), add(center, offset));
-    count++;
-  }
-  if (base === 0 && passed <= 1e-8 && (!opacity || opacity[0] > .003)) mark(0, 0);
-  // Keep the near markers exact. Cull distant minor marks instead of
-  // redistributing them, with independent budgets for each visible decade.
-  for (let tier = gridSizes.length - 1; tier >= 0; tier--) {
-    if (opacity && opacity[tier] <= .003) continue;
-    let step = gridSizes[tier], first = Math.max(1, Math.ceil((base + passed - 1e-8) / step)), visible = Math.min(total, passed + Math.max(step * 12, step * focal / minPixels + Math.max(0, eyeOffset - passed))), last = Math.min(Math.floor((base + visible + 1e-8) / step), first + perTierLimit - 1);
-    index = 0;
-    for (let n = first; n <= last; n++) {
-      let m = n * step;
-      if (tapeTier(m) !== tier) continue;
-      mark(m, tier);
-    }
-  }
-  return count;
-}
 
-const trajectoryVS = gridVS.replace("attribute float priority;", "attribute vec3 colorA;attribute vec3 colorB;").replace("uniform vec4 higher;uniform vec4 higherExtra;", "varying vec3 pathColor;").replace("alpha=opacity*(1.-(priority>6.5?higherExtra.w:priority>5.5?higherExtra.z:priority>4.5?higherExtra.y:priority>3.5?higherExtra.x:priority>2.5?higher.w:priority>1.5?higher.z:priority>.5?higher.y:0.));", "alpha=opacity;vec3 colA=colorA,colB=colorB;pathColor=colorA;").replace("A=mix(A,B,t);", "A=mix(A,B,t);colA=mix(colA,colB,t);").replace("B=mix(B,A,t);", "B=mix(B,A,t);colB=mix(colB,colA,t);").replace("gl_Position=c;rel=", "gl_Position=c;pathColor=mix(colA,colB,corner.x);rel=");
 
-const trajectoryFS = gridFS.replace("uniform vec3 color;", "varying vec3 pathColor;").replace("vec4(color,a)", "vec4(pathColor,a)");
-
-const tp = locations(makeProgram(trajectoryVS, trajectoryFS), [ "a", "b", "corner", "colorA", "colorB" ], [ "rot", "proj", "viewport", "thickness", "minPixel", "maxPixel", "fadeRange", "opacity", "playerRel", "tileRel" ]);
 
 // Flight ribbons: a glass slab under you along the path, cut into tiles that
 // are fixed in the world (measured along the path from a fixed start), so
@@ -6965,8 +5927,6 @@ function render(dt = 0) {
     canvas.width = w;
     canvas.height = h;
   }
-  // The old lattice's ground-label depth pass is no longer needed.
-  groundDepthReady = false;
   const nest = active ? computeNest(p) : null;
   gl.viewport(0, 0, w, h);
   gl.clearColor(.68, .76, .8, 1);
@@ -7022,7 +5982,6 @@ function render(dt = 0) {
       draw(bufferPilotData(data));
     } else if (!cfg.pilotClassicMesh || pilotAsset) draw(animatedPilotMesh(p));
   }
-  finishGroundDepth(w, h);
   if (active) {
     drawNest(nest, p, we, wr, projection, w, h);
     refreshPrediction(p);
@@ -7399,26 +6358,6 @@ function buildSettings() {
     let e = document.createElement("small");
     e.textContent = str;
     parent.appendChild(e);
-  }
-  function thicknessStops() {
-    return [ 625e-6, .001, .00125, .0025, .005, .0075, .01, .0125, .015, .02, .025, .03, .04, .05, .06, .07, .08, .09, .1, .125, .15, .16, .175, .2, .225, .25, .3, .35, .4, .45, .5, .55, .6, .65, .7, .75, .8, .85, .9, .95, 1 ];
-  }
-  function formatThickness(v) {
-    let factor = v >= 1 ? 1 : v >= .01 ? 100 : 1e3, unit = v >= 1 ? "m" : v >= .01 ? "cm" : "mm";
-    return (v * factor).toLocaleString("en-CA", {
-      maximumFractionDigits: 6
-    }) + " " + unit;
-  }
-  function thicknessRange(parent, get, set) {
-    let stops = thicknessStops();
-    function index(v) {
-      let best = 0;
-      for (let i = 1; i < stops.length; i++) if (Math.abs(stops[i] - v) < Math.abs(stops[best] - v)) best = i;
-      return best;
-    }
-    let control = range(parent, "World line thickness", 0, stops.length - 1, 1, () => index(get()), v => set(stops[clamp(Math.round(v), 0, stops.length - 1)]), () => formatThickness(get()));
-    control.i.setAttribute("aria-label", "World line thickness");
-    return control;
   }
   function range(parent, title, min, max, step, get, set, format = v => v) {
     let l = document.createElement("label"), o = document.createElement("output"), i = document.createElement("input"), fine = step % 1 !== 0 && !/logarithmic/i.test(title), drag = null;
@@ -7822,34 +6761,7 @@ function buildSettings() {
       maximumFractionDigits: 3
     }) + " c" : str;
   }
-  function speedIndex(v) {
-    let lo = 0, hi = speedStopsUI.length - 1;
-    while (lo < hi) {
-      let m = lo + hi >> 1;
-      if (speedStopsUI[m] < v) lo = m + 1; else hi = m;
-    }
-    return lo > 0 && v - speedStopsUI[lo - 1] < speedStopsUI[lo] - v ? lo - 1 : lo;
-  }
   const gridCardRefresh = [];
-  function copyGridSetting(key, index) {
-    let value = cfg[key][index];
-    for (let i = 0; i < gridSizes.length; i++) {
-      cfg[key][i] = value;
-      if (key === "gridRangeMin") cfg.ranges[i] = Math.max(cfg.ranges[i], value); else if (key === "ranges") cfg.gridRangeMin[i] = Math.min(cfg.gridRangeMin[i], value); else if(key==="gridTimeFullFast")cfg.gridTimeFullSlow[i]=Math.max(cfg.gridTimeFullSlow[i],value);else if(key==="gridTimeFullSlow")cfg.gridTimeFullFast[i]=Math.min(cfg.gridTimeFullFast[i],value);
-    }
-    for (let refresh of gridCardRefresh) refresh();
-  }
-  function copyControl(parent, control, key, index) {
-    let b = document.createElement("button");
-    b.type = "button";
-    b.className = "grid-copy-all";
-    b.textContent = "Copy to all";
-    b.title = "Copy this value to all eight grid levels";
-    b.setAttribute("aria-label", "Copy " + key + " from " + formatDistance(gridSizes[index]) + " to all eight grids");
-    b.onclick = () => copyGridSetting(key, index);
-    parent.appendChild(b);
-    return control;
-  }
   function speedRange(parent, title, get, set, min = 0, units = "m/s") {
     let factor = units === "km/h" ? 3.6 : 1, stops = speedStopsUI.map(v => units === "km/h" ? Math.round(v * factor) : v).filter(v => v >= min);
     if (stops[0] !== min) stops.unshift(min);
@@ -7970,10 +6882,12 @@ function buildSettings() {
   }, v => v.toFixed(2) + " m²");
   updateTrim();
   range(aero, "Input response time", .03, .5, .01, () => cfg.flightInputTime, v => cfg.flightInputTime = v, v => Math.round(v * 1e3) + " ms");
-  range(aero,"Extreme attitude recovery",0,1,.5,()=>cfg.flightRecovery??1,v=>cfg.flightRecovery=v,v=>v===1?"Assisted":v===.5?"Natural":"Unassisted");
-  small(aero,"W dives, S flares, A/D banks. Body attitude and velocity remain independent. Angular momentum decays naturally; extreme-attitude recovery is optional. Powered and vacuum controls use a sandbox attitude actuator; thrust follows the body axis.");
+  select(aero, "Bank stick", [ [ "level", "Bank angle · centre levels the wings" ], [ "hold", "Roll · centre holds your bank" ], [ "free", "Free roll · no bank limit (aerobatic)" ] ], () => cfg.bankMode, v => cfg.bankMode = v);
+  range(aero, "Bank limit", 20, 90, 1, () => cfg.bankLimit, v => cfg.bankLimit = v, v => v + "°");
+  range(aero, "Turn coordination", 0, 1, .05, () => cfg.turnCoordination, v => cfg.turnCoordination = v, v => v ? Math.round(v * 100) + "%" : "Off");
+  small(aero, "W dives, S flares, A/D bank. Airflow holds the suit near the angle of attack the pitch input asks for (full flare stops just short of stall) and swings the nose into the relative wind, so the body follows the flight path. Banking tilts the lift; turn coordination adds the extra flare a level turn needs, so banking carves a turn instead of a sinking spiral. Every airflow moment scales with dynamic pressure, so authority fades in thin air and is absent in vacuum, where you fall ballistically and keep your momentum; there, and under boost, a direct body actuator still lets you orient. Thrust follows the body axis.");
   buttons(aero, [ [ 0, "Reset flight baseline" ] ], () => {
-    for (let k of [ "pilotMass", "wingArea", "terminalMode", "airDensity0", "airScaleHeight", "brakeDrag", "flightInputTime","flightRecovery","brakeMode", "brakeStrength", "brakeThrottle", "boost", "throttle" ]) cfg[k] = defaults[k];
+    for (let k of [ "pilotMass", "wingArea", "terminalMode", "airDensity0", "airScaleHeight", "brakeDrag", "flightInputTime", "bankMode", "bankLimit", "turnCoordination", "brakeMode", "brakeStrength", "brakeThrottle", "boost", "throttle" ]) cfg[k] = defaults[k];
     if (player) player.flightControl = null;
     buildSettings();
   });
@@ -8607,7 +7521,7 @@ document.addEventListener("pointerdown", e => {
 // 6.8 m at step 0, from about 1.9 m out to about 2e11 m. Every notch is the
 // same ratio, so zooming feels even and speeds up in metres the farther out
 // you are, and stepping back in always lands on exactly the same distances.
-const ZOOM_MIN_STEP = -9, ZOOM_MAX_STEP = 168, ZOOM_STEPS_PER_DECADE = 16;
+const ZOOM_MIN_STEP = -9, ZOOM_MAX_STEP = 168;
 
 function zoomDistance(step) {
   // Literal numbers: settings are normalised before the constants above exist.
