@@ -87,14 +87,14 @@ export const defaults = {
   "gridGhost": .1,
   "curvature": true,
   "instruments": true,
-  "prediction": false,
+  "prediction": true,
   "predictionMode": "posture",
   "predictionTape": true,
   "predictionTapeSpeedFade": true,
   "predictionTapeGradient": true,
   "predictionTapeWidth": 1.6,
   "predictionRibbonWidth": .38,
-  "predictionStyleRevision": 1,
+  "predictionStyleRevision": 2,
   "predictionSeconds": 45,
   "predictionOpacity": .85,
   "predictionWarning": 8,
@@ -167,5 +167,9 @@ export const defaults = {
   "gridRankAlpha": [ .8, .8, .8, .8, .8, .8, .8, .8 ],
   "gridRankFalloff": [ .5, .5, .5, .5, .5, .5, .5, .5 ],
   "gridRankWidth": [ 1.5, 2, 3, 4.5, 4.5, 4.5, 4.5, 4.5 ],
-  "gridRankLabels": [ true, true, true, true, true, true, true, true ]
+  "gridRankLabels": [ true, true, true, true, true, true, true, true ],
+  "trail": true,
+  "trailSeconds": 30,
+  "trailOpacity": .6,
+  "ribbonWidth": 1.8
 };

@@ -65,6 +65,9 @@ const numberLimits = {
   gridVisibleScales: [ 1, 4 ],
   targetFps: [ 30, 240 ],
   renderScale: [ .4, 1 ],
+  trailSeconds: [ 3, 180 ],
+  trailOpacity: [ 0, 1 ],
+  ribbonWidth: [ .2, 8 ],
   flightModelVersion: [ 1, 1 ],
   airDensity0: [ 0, 5 ],
   airScaleHeight: [ 1e3, 4e4 ],
@@ -264,12 +267,13 @@ function normalizeSettings(saved, strict = false) {
     for (const k of [ "pilotMass", "wingArea", "terminalMode", "airDensity0", "airScaleHeight", "brakeDrag", "flightInputTime","flightRecovery","brakeMode", "brakeStrength", "brakeThrottle", "boost", "throttle" ]) result[k] = defaults[k];
   }
   result.flightModelVersion = 1;
-  result.prediction = false;
-  if (saved.predictionStyleRevision !== 1) {
+  if (saved.predictionStyleRevision !== 1 && saved.predictionStyleRevision !== 2) {
     if (saved.predictionTapeWidth === undefined || saved.predictionTapeWidth === 2.4) result.predictionTapeWidth = 1.6;
     result.predictionTapeGradient = true;
   }
-  result.predictionStyleRevision = 1;
+  // Revision 2 brings the prediction back as the AR ribbon; switch it on once.
+  if (saved.predictionStyleRevision !== 2) result.prediction = true;
+  result.predictionStyleRevision = 2;
   if (!Object.prototype.hasOwnProperty.call(saved, "gravityMode") && !Object.prototype.hasOwnProperty.call(saved, "planetMass") && ((saved.gravity ?? 9.81) !== 9.81 || (saved.planetRadius ?? 6371e3) !== 6371e3)) result.gravityMode = "surface";
   if (saved.gridModelVersion !== 1 && saved.gridModelVersion !== 2) {
     for (const k of [ "gridTimeFast", "gridTimeFullFast", "gridTimeFullSlow", "gridTimeSlow", "gridOpacityMin", "gridOpacityMax", "gridOpacityBelow", "gridOpacityAbove", "gridGroundEnabled", "gridGroundLabelEnabled", "gridGroundMode", "gridGroundNear", "gridGroundFar", "gridGroundOpacity", "gridOpticalAir", "gridOpticalGround", "gridOpticalMinPx", "gridOpticalFullPx", "gridOpticalMaxPx", "gridOpticalOverride", "gridMode", "ranges", "gridRangeMin" ]) result[k] = JSON.parse(JSON.stringify(defaults[k]));
@@ -1640,7 +1644,7 @@ function clearChunks() {
   for (let g of allGridBuffers) g.key = "";
 }
 
-function reset(generateTerrain=true){clearOrbitModes();terrainView=null;
+function reset(generateTerrain=true){clearOrbitModes();terrainView=null;clearTrail();
   lastTerrainView = null;
   lastTerrainViewAt = 0;
   airAccumulator = 0;
@@ -5710,7 +5714,7 @@ function predictFlight(p, powered, braking = false, controls = flightControls(),
 }
 
 function refreshPrediction(p) {
-  if (true || !cfg.prediction || !launched || crashed || p.grounded) {
+  if (!cfg.prediction || !launched || crashed || p.grounded) {
     prediction = {
       points: [],
       hit: null,
@@ -5920,72 +5924,164 @@ const trajectoryFS = gridFS.replace("uniform vec3 color;", "varying vec3 pathCol
 
 const tp = locations(makeProgram(trajectoryVS, trajectoryFS), [ "a", "b", "corner", "colorA", "colorB" ], [ "rot", "proj", "viewport", "thickness", "minPixel", "maxPixel", "fadeRange", "opacity", "playerRel", "tileRel" ]);
 
+// Flight ribbons. Ahead: the forecast path as an augmented-reality tape the
+// width of your wings, banked like your wings, coloured by how far ahead each
+// part is (grid colours: under 1 m white, to 10 m green, to 100 m blue ...),
+// with tape-measure ticks and a flowing chevron pattern. Behind: the path you
+// flew as a softer, whiter smoke ribbon measured back from you, which spreads
+// and fades with age.
+const ribbonDerivatives = !!gl.getExtension("OES_standard_derivatives");
+
+const ribbonVS = "precision " + precision + " float;attribute vec3 center;attribute vec3 side;attribute float across;attribute float dist;attribute float age;uniform mat4 rot;uniform mat4 proj;uniform vec2 viewport;uniform vec3 tileRel;uniform float minPx;varying float vAcross;varying float vDist;varying float vAge;varying float vEye;void main(){vec3 c=center+tileRel;vec4 vc=rot*vec4(c,1.),ve=rot*vec4(c+side,1.);float k=1.;if(vc.z<-.1&&ve.z<-.1){vec4 pc=proj*vc,pe=proj*ve;float px=length((pe.xy/pe.w-pc.xy/pc.w)*viewport*.5);if(px>1e-4&&px<minPx)k=minPx/px;}vAcross=across;vDist=dist;vAge=age;vEye=-(rot*vec4(c+side*across*k,1.)).z;gl_Position=proj*rot*vec4(c+side*across*k,1.);}";
+
+const ribbonFS = (ribbonDerivatives ? "#extension GL_OES_standard_derivatives : enable\n#define RIBBON_TICKS 1\n" : "") + `precision ${precision} float;uniform vec3 palette[8];uniform float kind;uniform float time;uniform float opacity;uniform float hitDist;uniform float endDist;uniform float maxAge;varying float vAcross;varying float vDist;varying float vAge;varying float vEye;
+float rHash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+float rNoise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(rHash(i),rHash(i+vec2(1.,0.)),f.x),mix(rHash(i+vec2(0.,1.)),rHash(i+1.),f.x),f.y);}
+vec3 tierColor(float idx){vec3 c=palette[0];for(int k=1;k<8;k++)if(float(k)<=idx+.5)c=palette[k];return c;}
+void main(){
+ float d=max(vDist,0.),idx=clamp(ceil(log(max(d,1.))/2.302585-1e-4),0.,7.),a=abs(vAcross),s=pow(10.,max(idx-1.,0.));
+ vec3 col=tierColor(idx),tickCol=tierColor(max(idx-1.,0.));
+ float tick=0.;
+ #ifdef RIBBON_TICKS
+ float fw=max(fwidth(d),1e-5),m=abs(fract(d/s+.5)-.5)*s;
+ tick=(1.-smoothstep(fw*1.2,fw*2.6,m))*(1.-smoothstep(.06,.2,fw/s))*step(.5,d);
+ #endif
+ float alpha;
+ if(kind<.5){
+  float edge=smoothstep(.7,.93,a)*(1.-smoothstep(.96,1.,a));
+  float per=max(1.,s)*.5,f=fract((d+a*per*.7)/per-time*1.4);
+  float chevron=smoothstep(0.,.08,f)*(1.-smoothstep(.1,.3,f));
+  col=mix(col,vec3(1.),.18*edge);
+  col=mix(col,tickCol*1.1+.15,tick);
+  alpha=opacity*(.14+.6*edge+.2*chevron+.85*tick);
+  alpha*=smoothstep(1.2,5.,d)*(1.-smoothstep(endDist*.88,endDist,d))*smoothstep(.4,2.5,vEye);
+  if(hitDist>0.&&d>hitDist-max(8.,hitDist*.04)){col=vec3(1.,.16,.1);alpha=max(alpha,opacity*(.55+.35*sin(time*12.)));}
+ }else{
+  vec3 smoke=mix(col,vec3(.93,.95,.98),.55);
+  float n=rNoise(vec2(d*.35-time*.2,vAcross*1.7+vAge*.5))*.6+rNoise(vec2(d*1.3,vAcross*4.-time*.4))*.4;
+  float body=1.-smoothstep(.3,1.,a+(n-.5)*.55);
+  float life=1.-smoothstep(maxAge*.5,maxAge,vAge);
+  col=mix(smoke,mix(tickCol,vec3(1.),.35),tick*.7);
+  alpha=opacity*life*body*(.3+.55*n+.45*tick);
+  // The trail runs through the chase camera; keep it clear of the lens.
+  alpha*=smoothstep(.6,3.,d)*smoothstep(4.,16.,vEye);
+ }
+ if(alpha<.003)discard;
+ gl_FragColor=vec4(col,clamp(alpha,0.,1.));
+}`;
+
+const rp = locations(makeProgram(ribbonVS, ribbonFS), [ "center", "side", "across", "dist", "age" ], [ "rot", "proj", "viewport", "tileRel", "minPx", "palette[0]", "kind", "time", "opacity", "hitDist", "endDist", "maxAge" ]);
+
+const ribbonBuffer = gl.createBuffer();
+
+var trail = [];
+
+function clearTrail() {
+  trail = [];
+}
+
+function wingRight(p) {
+  return norm(global(bodyFrame(p).r, basis(p.x, p.z)));
+}
+
+// Sample where you have been: about every 1/30 s of travel, at least 0.5 m apart.
+function recordTrail(p) {
+  if (!launched || crashed || !p || p.grounded) return;
+  const now = p.flightTime || 0, pos = world([ p.x, p.y, p.z ]), last = trail.at(-1);
+  if (last && now < last.t) clearTrail();
+  const latest = trail.at(-1);
+  if (!latest || Math.hypot(...sub(pos, latest.p)) >= Math.max(.5, (p.speed || 0) / 30)) trail.push({ p: pos, r: wingRight(p), t: now });
+  const oldest = now - cfg.trailSeconds;
+  let drop = 0;
+  while (drop < trail.length - 2 && trail[drop].t < oldest) drop++;
+  if (drop) trail.splice(0, drop);
+  if (trail.length > 8e3) trail.splice(0, trail.length - 8e3);
+}
+
+// Build a strip. Each sample: world position, wing "right" vector, distance
+// from you along the path, age in seconds. Wing direction is kept
+// perpendicular to the path so the strip lies flat like your wings.
+function ribbonStrip(samples, origin, half, spread) {
+  const out = [], n = samples.length;
+  if (n < 2) return out;
+  const sides = samples.map((q, i) => {
+    const t = norm(sub(samples[Math.min(n - 1, i + 1)].p, samples[Math.max(0, i - 1)].p));
+    let r = sub(q.r, mul(t, dot(q.r, t)));
+    if (Math.hypot(...r) < 1e-3) r = cross(norm(q.p), t);
+    return mul(norm(r), half * (1 + spread * (q.age || 0)));
+  });
+  for (let i = 0; i < n - 1; i++) {
+    const A = sub(samples[i].p, origin), B = sub(samples[i + 1].p, origin), sa = sides[i], sb = sides[i + 1], da = samples[i].d, db = samples[i + 1].d, aa = samples[i].age || 0, ab = samples[i + 1].age || 0;
+    const v = (C, S, across, d, age) => out.push(...C, ...S, across, d, age);
+    v(A, sa, -1, da, aa); v(A, sa, 1, da, aa); v(B, sb, -1, db, ab);
+    v(A, sa, 1, da, aa); v(B, sb, 1, db, ab); v(B, sb, -1, db, ab);
+  }
+  return out;
+}
+
+function drawRibbon(data, kind, opacity, minPx, extra) {
+  if (!data.length || opacity <= 0) return;
+  gl.uniform1f(rp.u.kind, kind);
+  gl.uniform1f(rp.u.opacity, opacity);
+  gl.uniform1f(rp.u.minPx, minPx);
+  gl.uniform1f(rp.u.hitDist, extra.hitDist || 0);
+  gl.uniform1f(rp.u.endDist, extra.endDist || 1e9);
+  gl.uniform1f(rp.u.maxAge, extra.maxAge || 1);
+  gl.bindBuffer(gl.ARRAY_BUFFER, ribbonBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.DYNAMIC_DRAW);
+  bindAttrs(rp, [ [ "center", 3, 0 ], [ "side", 3, 12 ], [ "across", 1, 24 ], [ "dist", 1, 28 ], [ "age", 1, 32 ] ], 36);
+  gl.drawArrays(gl.TRIANGLES, 0, data.length / 9);
+  unbindAttrs(rp);
+}
+
 function drawPrediction(p, eye, rot, proj, w, h) {
-  if (!cfg.prediction || prediction.points.length < 2) return;
-  let verts = [], marker = [], ticks = gridSizes.map(() => []), origin = world([ p.x, p.y, p.z ]), segments = prediction.tapeSegments || tapeSegments(prediction.points, prediction.times), progress = predictionProgress(segments, p, origin), passed = progress.station, points = clippedTape(segments, passed), palette = gridSizes.map((_, i) => gridColor(i)), tierOpacity = gridSizes.map((_, i) => cfg.predictionTapeSpeedFade ? cfg.gridEnabled[i] ? clamp(gridSpeedOpacity(i, p.speed), 0, 1) : 0 : 1);
-  function emit(target, a, b, ca, cb) {
-    let A = sub(a, origin), B = sub(b, origin);
-    if (gridInstancing) target.push(...A, ...B, ...ca, ...cb); else for (let c of corners) target.push(...A, ...B, ...c, ...ca, ...cb);
-  }
-  if (prediction.posture && points.length > 1) points[0] = origin;
-  let distance = points.length > 1 ? predictionRope(points, points[0], (a, b, ca, cb) => {
-    let c = palette[0];
-    emit(verts, a, b, cfg.predictionTape && !cfg.predictionTapeGradient ? c : ca, cfg.predictionTape && !cfg.predictionTapeGradient ? c : cb);
-  }) : 0;
-  if (cfg.predictionTape) {
-    let right = global(bodyFrame(p).r, basis(p.x, p.z)), base = prediction.tapeStation || 0;
-    tapeMarks(segments, right, Math.abs(proj[5]) * h * .5, eye, (m, tier, a, b) => {
-      let c = palette[tier];
-      emit(ticks[tier], a, b, c, c);
-    }, cfg.predictionTapeWidth, base, passed, tierOpacity, mobile ? 180 : 320);
-  }
-  if (prediction.hit) {
-    let q = prediction.hit, sz = clamp(distance * .012, 3, 80), c = [ 1, 0, 0 ], a = chart(q), B = basis(a[0], a[2]), up = B[1], east = mul(B[0], sz), north = mul(B[2], sz), center = add(q, up);
-    emit(marker, sub(center, east), add(center, east), c, c);
-    emit(marker, sub(center, north), add(center, north), c, c);
-  }
-  gl.enable(gl.BLEND);
-  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-  gl.depthMask(false);
-  gl.useProgram(tp.pr);
-  if (logDepth) gl.uniform1f(tp.u.logFar, depthFactor);
-  gl.uniformMatrix4fv(tp.u.rot, false, rot);
-  gl.uniformMatrix4fv(tp.u.proj, false, proj);
-  gl.uniform2f(tp.u.viewport, w, h);
-  gl.uniform1f(tp.u.thickness, .12);
-  gl.uniform1f(tp.u.maxPixel, 0);
-  gl.uniform3fv(tp.u.playerRel, sub(origin, eye));
-  gl.uniform3fv(tp.u.tileRel, sub(origin, eye));
-  function draw(data, opacity, fade, width) {
-    if (!data.length) return;
-    gl.uniform1f(tp.u.minPixel, width * w / Math.max(1, canvas.clientWidth));
-    gl.uniform1f(tp.u.fadeRange, fade);
-    gl.uniform1f(tp.u.opacity, opacity);
-    gl.bindBuffer(gl.ARRAY_BUFFER, pathBuffer);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.DYNAMIC_DRAW);
-    if (gridInstancing) {
-      let attrs = [ [ "a", 3, 0 ], [ "b", 3, 12 ], [ "colorA", 3, 24 ], [ "colorB", 3, 36 ] ];
-      bindAttrs(tp, attrs, 48);
-      for (let [ name ] of attrs) gridInstancing.vertexAttribDivisorANGLE(tp.a[name], 1);
-      gl.bindBuffer(gl.ARRAY_BUFFER, gridCornerBuffer);
-      bindAttrs(tp, [ [ "corner", 2, 0 ] ], 8);
-      gridInstancing.drawArraysInstancedANGLE(gl.TRIANGLES, 0, 6, data.length / 12);
-      for (let [ name ] of attrs) gridInstancing.vertexAttribDivisorANGLE(tp.a[name], 0);
-    } else {
-      bindAttrs(tp, [ [ "a", 3, 0 ], [ "b", 3, 12 ], [ "corner", 2, 24 ], [ "colorA", 3, 32 ], [ "colorB", 3, 44 ] ], 56);
-      gl.drawArrays(gl.TRIANGLES, 0, data.length / 14);
+  recordTrail(p);
+  const origin = world([ p.x, p.y, p.z ]), dpr = w / Math.max(1, canvas.clientWidth), half = cfg.ribbonWidth * .5;
+  let behind = [], ahead = [], hitDist = 0, endDist = 0;
+  if (cfg.trail && trail.length > 1) {
+    const now = p.flightTime || 0, samples = [];
+    let d = Math.hypot(...sub(origin, trail.at(-1).p));
+    samples.push({ p: origin, r: wingRight(p), d: 0, age: 0 });
+    for (let i = trail.length - 1; i >= 0; i--) {
+      if (i < trail.length - 1) d += Math.hypot(...sub(trail[i + 1].p, trail[i].p));
+      samples.push({ p: trail[i].p, r: trail[i].r, d: d, age: Math.max(0, now - trail[i].t) });
     }
-    unbindAttrs(tp);
+    behind = ribbonStrip(samples, origin, half, .05);
   }
-  // The rope does not desaturate or fade with predicted collision time.
-  // Keep the hit cross a separate, fully opaque warning, with depth testing.
-  if (cfg.predictionTape) {
-    gl.uniform1f(tp.u.thickness, cfg.predictionRibbonWidth * 2);
-    draw(verts, cfg.predictionOpacity, 1e30, 3.5);
-    gl.uniform1f(tp.u.thickness, .2);
-    for (let i = 0; i < ticks.length; i++) if (tierOpacity[i] > .003) draw(ticks[i], cfg.predictionOpacity * tierOpacity[i], 1e30, 6.5);
-  } else draw(verts, cfg.predictionOpacity, 1e30, 2.2);
-  draw(marker, 1, 1e30, 3.5);
+  if (cfg.prediction && prediction.points.length > 1) {
+    const segments = prediction.tapeSegments || tapeSegments(prediction.points, prediction.times), passed = predictionProgress(segments, p, origin).station;
+    let points = clippedTape(segments, passed);
+    if (points.length > 1) {
+      points[0] = origin;
+      const stride = Math.max(1, Math.ceil(points.length / 1500)), right = wingRight(p), samples = [];
+      let d = 0;
+      for (let i = 0; i < points.length; i++) {
+        if (i) d += Math.hypot(...sub(points[i], points[i - 1]));
+        if (i % stride === 0 || i === points.length - 1) samples.push({ p: points[i], r: right, d: d, age: 0 });
+      }
+      endDist = d;
+      if (prediction.hit) hitDist = d;
+      ahead = ribbonStrip(samples, origin, half, 0);
+    }
+  }
+  if (!behind.length && !ahead.length) return;
+  gl.enable(gl.BLEND);
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthMask(false);
+  gl.useProgram(rp.pr);
+  if (logDepth) gl.uniform1f(rp.u.logFar, depthFactor);
+  gl.uniformMatrix4fv(rp.u.rot, false, rot);
+  gl.uniformMatrix4fv(rp.u.proj, false, proj);
+  gl.uniform2f(rp.u.viewport, w, h);
+  gl.uniform3fv(rp.u.tileRel, sub(origin, eye));
+  gl.uniform3fv(rp.u["palette[0]"], gridSizes.flatMap((_, i) => gridColor(i)));
+  gl.uniform1f(rp.u.time, (performance.now() / 1e3) % 1e4);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  drawRibbon(behind, 1, cfg.trailOpacity, 3 * dpr, { maxAge: cfg.trailSeconds });
+  // The forecast glows additively, like a head-up display projected on the world.
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+  drawRibbon(ahead, 0, cfg.predictionOpacity, 4 * dpr, { hitDist: hitDist, endDist: endDist });
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   gl.depthMask(true);
   gl.disable(gl.BLEND);
   gl.useProgram(prog);
@@ -7204,7 +7300,20 @@ function buildSettings() {
   small(lab, "For dive recovery, hold S or the pull-up stick for about four seconds, then release. Observe vertical speed and attitude. For a vacuum boost test, select Vacuum in Planet & air first, then press Boost during the vertical test.");
   let hud = field("Flight instruments");
   check(hud, "Aircraft-style instrument HUD", () => cfg.instruments, v => cfg.instruments = v);
-  small(hud, "Trajectory prediction is disabled during flight validation. Previous ribbon preferences are retained. G-load measures aerodynamic and propulsion acceleration excluding gravity.");
+  check(hud, "Prediction ribbon ahead (T)", () => cfg.prediction, v => {
+    cfg.prediction = v;
+    pathStamp = -Infinity;
+  });
+  range(hud, "Prediction time", 10, 90, 1, () => cfg.predictionSeconds, v => {
+    cfg.predictionSeconds = v;
+    pathStamp = -Infinity;
+  }, v => v + " s");
+  range(hud, "Prediction opacity", 0, 1, .01, () => cfg.predictionOpacity, v => cfg.predictionOpacity = v, v => Math.round(v * 100) + "%");
+  check(hud, "Smoke trail behind you", () => cfg.trail, v => cfg.trail = v);
+  range(hud, "Trail length", 3, 180, 1, () => cfg.trailSeconds, v => cfg.trailSeconds = v, v => v + " s");
+  range(hud, "Trail opacity", 0, 1, .01, () => cfg.trailOpacity, v => cfg.trailOpacity = v, v => Math.round(v * 100) + "%");
+  range(hud, "Ribbon width", .2, 8, .1, () => cfg.ribbonWidth, v => cfg.ribbonWidth = v, v => v.toFixed(1) + " m");
+  small(hud, "The ribbon ahead is your forecast path at the width and bank of your wings, coloured by distance with the grid colours (white under 1 m, green to 10 m, blue to 100 m, purple to 1 km …) and tape-measure ticks; it turns red where you would hit the ground. The smoke trail behind is measured back from you the same way. G-load measures aerodynamic and propulsion acceleration excluding gravity.");
   let ground = field("Summit movement");
   speedRange(ground, "Walking pace (m/s)", () => cfg.walkSpeed, v => cfg.walkSpeed = v, .5);
   speedRange(ground, "Peak running speed (m/s)", () => cfg.runSpeed, v => cfg.runSpeed = v, 3);
@@ -7404,7 +7513,9 @@ addEventListener("keydown", e => {
     saveSettings();
   }
   if (k === "t") {
-    cfg.prediction = false;
+    cfg.prediction = !cfg.prediction;
+    pathStamp = -Infinity;
+    saveSettings();
   }
   if (k === "h") {
     cfg.instruments = !cfg.instruments;
