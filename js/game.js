@@ -63,6 +63,9 @@ const numberLimits = {
   gridMaxOpacity: [ 0, 1 ],
   gridFadeSpeed: [ 1, 30 ],
   gridVisibleScales: [ 1, 4 ],
+  gridCellPixels: [ 1, 16 ],
+  gridCellOpacity: [ 0, 1 ],
+  gridPaintPixels: [ .5, 8 ],
   flightModelVersion: [ 1, 1 ],
   airDensity0: [ 0, 5 ],
   airScaleHeight: [ 1e3, 4e4 ],
@@ -714,10 +717,41 @@ let depthFactor = 1;
 
 const precision = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT)?.precision ? "highp" : "mediump";
 
+// Ground grid painted by the terrain shader. Each fragment's chart coordinates
+// are measured relative to a nearby sea-level anchor (computed in double
+// precision on the CPU), so lines stay sharp at planetary distances and follow
+// the rendered surface exactly, with terrain occlusion for free.
+const gridPaintAvailable = precision === "highp" && !!gl.getExtension("OES_standard_derivatives") && gl.getParameter(gl.MAX_FRAGMENT_UNIFORM_VECTORS) >= 64;
+
+const gridPaintGLSL = gridPaintAvailable ? `uniform float gridPaintOn;uniform mat3 gridFrame;uniform vec3 gridEyeA;uniform vec3 gridGeo;uniform vec2 gridPx;uniform vec4 gridA[8];uniform vec4 gridB[8];uniform vec4 gridC[8];
+float gridBand(float d,float fw,float px){return 1.-smoothstep(px*.5-.5,px*.5+.5,d/max(fw,1e-7));}
+vec3 paintGrid(vec3 lit){
+ vec3 w=gridFrame*world+gridEyeA;
+ float R=gridGeo.x,sa=gridGeo.y,ca=gridGeo.z,up=R+w.y;
+ float Z=up*ca-w.z*sa,Y=up*sa+w.z*ca,h=sqrt(w.x*w.x+Z*Z);
+ vec2 chart=vec2(atan(w.x,Z),atan(w.z-sa*w.x*w.x/max(1e-3,h+Z),h*ca+Y*sa))*R;
+ for(int i=0;i<8;i++){
+  vec4 a=gridA[i],b=gridB[i],c=gridC[i];
+  if(a.w<=.002&&c.z<=.002)continue;
+  vec2 uv=a.xy+chart/a.z,fw=fwidth(uv),f=abs(fract(uv+.5)-.5);
+  float dense=1.-smoothstep(.033,.083,max(fw.x,fw.y));
+  float line=max(gridBand(f.x,fw.x,gridPx.x),gridBand(f.y,fw.y,gridPx.x))*a.w*dense;
+  if(c.z>.002){
+   vec2 lo=c.xy,e=min(abs(uv-lo),abs(uv-lo-1.)),tol=fw*gridPx.y;
+   vec2 inside=step(lo-tol,uv)*step(uv,lo+1.+tol);
+   line=max(line,max(gridBand(e.x,fw.x,gridPx.y)*inside.y,gridBand(e.y,fw.y,gridPx.y)*inside.x)*c.z);
+  }
+  lit=mix(lit,b.rgb,clamp(line,0.,1.));
+ }
+ return lit;
+}
+` : "";
+
 const vs = `precision ${precision} float;attribute vec3 p;attribute vec3 n;attribute vec3 c;attribute float forestMask;varying float forestCoverage;uniform mat4 vp;uniform vec3 eye;uniform mat3 modelBasis;uniform vec3 modelOffset;uniform vec3 texturePhase;varying vec3 surfacePos;varying vec3 surfaceNormal;varying vec3 col;varying vec3 world;varying vec3 normal;varying float d;void main(){col=c;forestCoverage=forestMask;surfacePos=p+texturePhase;surfaceNormal=n;normal=modelBasis*n;world=modelBasis*p+modelOffset;d=length(world-eye);gl_Position=vp*vec4(world,1.);}`;
 
-const fs = `precision ${precision} float;varying vec3 col;varying vec3 world;varying vec3 normal;varying vec3 surfacePos;varying vec3 surfaceNormal;varying float d;varying float forestCoverage;uniform vec3 eye;uniform float fogOn;uniform float fogDistance;uniform float material;uniform float textureStrength;uniform sampler2D surfaceTex;
+const fs = `${gridPaintAvailable ? "#extension GL_OES_standard_derivatives : enable\n" : ""}precision ${precision} float;varying vec3 col;varying vec3 world;varying vec3 normal;varying vec3 surfacePos;varying vec3 surfaceNormal;varying float d;varying float forestCoverage;uniform vec3 eye;uniform float fogOn;uniform float fogDistance;uniform float material;uniform float textureStrength;uniform sampler2D surfaceTex;
 ${atmosphereGLSL}
+${gridPaintGLSL}
 vec4 terrainTex(vec3 q,vec3 w,float scale){q/=scale;return texture2D(surfaceTex,q.zy)*w.x+texture2D(surfaceTex,q.xz)*w.y+texture2D(surfaceTex,q.xy)*w.z;}
 void main(){vec3 N=normalize(normal),sun=vec3(0.,1.,0.);vec3 albedo=col;float detail=1.;
 if(material>.5&&textureStrength>.001){vec3 w=pow(abs(normalize(surfaceNormal)),vec3(5.));w/=max(.001,w.x+w.y+w.z);
@@ -731,6 +765,7 @@ if(forest>.003){vec4 canopy=terrainTex(surfacePos,w,256.);float canopyShade=(can
 if(d<4000.){vec4 nearTex=terrainTex(surfacePos,w,16.);float nearFade=1.-smoothstep(450.,4000.,d);detail+=(nearTex.r-.5)*.42*nearFade*(1.-forest*.7)*(1.-snow*.5);}
 detail=clamp(1.+detail*textureStrength*(1.-water*.95),.32,1.65);albedo*=detail;}
 float light=.34+.66*max(0.,dot(N,sun));vec3 lit=albedo*light+albedo*vec3(.035,.055,.075)*max(0.,N.y);
+${gridPaintAvailable ? "if(gridPaintOn>.5)lit=paintGrid(lit);" : ""}
 if(fogOn>.5&&d>.01){vec3 ray=normalize(world-eye);float column=atmosphereColumn(ray,d/max(1.,fogDistance));vec3 extinction=exp(-column*vec3(.095,.20,.42));lit=lit*extinction+scatterDepth(column,ray,sun)*.78;}gl_FragColor=vec4(clamp(lit,0.,1.),1.);}`;
 
 function shader(type, src) {
@@ -785,6 +820,42 @@ const loc = {
   tex: gl.getUniformLocation(prog, "surfaceTex"),
   phase: gl.getUniformLocation(prog, "texturePhase")
 };
+
+const gridPaintLoc = Object.fromEntries([ "gridPaintOn", "gridFrame", "gridEyeA", "gridGeo", "gridPx", "gridA", "gridB", "gridC" ].map(k => [ k, gl.getUniformLocation(prog, k) ]));
+let gridPaintActive = false;
+
+function setGridPaint(on) {
+  if (gridPaintAvailable) gl.uniform1f(gridPaintLoc.gridPaintOn, on && gridPaintActive ? 1 : 0);
+}
+// Per-frame inputs for the painted ground grid: a sea-level anchor snapped to
+// 10 km near the player, the rotation from the camera frame into the anchor's
+// east/up/north frame, and per-scale line phase, opacity, colour and the
+// footprint of the cell the player is inside.
+function bindGridPaint(p, we, B) {
+  const R = radius(), wantLines = cfg.grid && cfg.gridSurfaceLines, wantCells = gridSizes.some((_, i) => gridCellEnabled(i));
+  gridPaintActive = gridPaintAvailable && active && !!p && (wantLines || wantCells);
+  if (!gridPaintAvailable) return;
+  setGridPaint(true);
+  if (!gridPaintActive) return;
+  const latMax = Math.PI / 2 * R, snap = Math.min(1e4, R / 4), xA = Math.round(p.x / snap) * snap, zA = clamp(Math.round(p.z / snap) * snap, -latMax, latMax), BA = basis(xA, zA), A = world([ xA, 0, zA ]);
+  const frame = [];
+  for (let c = 0; c < 3; c++) for (let r = 0; r < 3; r++) frame.push(dot(BA[r], B[c]));
+  gl.uniformMatrix3fv(gridPaintLoc.gridFrame, false, frame);
+  gl.uniform3fv(gridPaintLoc.gridEyeA, local(sub(we, A), BA));
+  gl.uniform3f(gridPaintLoc.gridGeo, R, Math.sin(zA / R), Math.cos(zA / R));
+  const dpr = canvas.width / Math.max(1, canvas.clientWidth);
+  gl.uniform2f(gridPaintLoc.gridPx, cfg.gridPaintPixels * dpr, cfg.gridCellPixels * dpr);
+  const a = [], b = [], c = [], frac = v => v - Math.floor(v);
+  for (let i = 0; i < gridSizes.length; i++) {
+    const step = gridSizes[i], ox = frac(xA / step), oz = frac(zA / step), lines = wantLines && gridTierEnabled(i) ? groundGridOpacity(i, p.speed) : 0;
+    a.push(ox, oz, step, lines);
+    b.push(...gridColor(i), 0);
+    if (gridCellEnabled(i)) c.push(Math.floor(ox + (p.x - xA) / step), Math.floor(oz + (p.z - zA) / step), cfg.gridCellOpacity, 0); else c.push(0, 0, 0, 0);
+  }
+  gl.uniform4fv(gridPaintLoc.gridA, a);
+  gl.uniform4fv(gridPaintLoc.gridB, b);
+  gl.uniform4fv(gridPaintLoc.gridC, c);
+}
 
 function view(eye, target, up = [ 0, 1, 0 ]) {
   let z = norm(sub(eye, target)), x = norm(cross(up, z)), y = cross(z, x);
@@ -1470,9 +1541,11 @@ function drawPlanet(eye, M, B, rot, projection, far) {
     terrainDrawTriangles += m.groundTriangles;
     if (treeVisible && m.count > groundCount) {
       gl.uniform1f(loc.material, 0);
+      setGridPaint(false);
       gl.drawElements(gl.TRIANGLES, m.count - groundCount, gl.UNSIGNED_SHORT, groundCount * 2);
       terrainDrawTriangles += (m.count - groundCount) / 3;
       terrainDrawTrees += m.trees;
+      setGridPaint(true);
     }
     terrainDrawPatches++;
   }
@@ -4869,7 +4942,7 @@ function buildGrid(i, p, g = gridBuffers[i], groundOnly = false, requested = gri
   // Continuous terrain-projected lines use the same geometry, width and opacity.
   g.surfaceSegments = 0;
   const surfaceSamples = new Map();
-  if (groundOnly && cfg.gridSurfaceLines) {
+  if (groundOnly && cfg.gridSurfaceLines && !gridPaintAvailable) {
     let edges = new Set(), samples = surfaceSamples;
     function surfaceSample(x, z) {
       let key = x + "," + z, s = samples.get(key);
@@ -5047,6 +5120,122 @@ function unbindAttrs(l) {
   for (let n of Object.values(l.a)) gl.disableVertexAttribArray(n);
 }
 
+// The cell you are inside, per enabled scale: its 12 edges drawn as thin
+// beams that never fade with speed, so you can always read which 1 km or
+// 10 km block of space you are in. Its ground footprint is painted by the
+// terrain shader. The bottom face is skipped at sea level, where the
+// painted footprint already marks it.
+const cellBuffers = gridSizes.map(() => ({
+  line: gl.createBuffer(),
+  key: "",
+  count: 0,
+  origin: [ 0, 0, 0 ],
+  top: 0
+}));
+
+function gridCellEnabled(i) {
+  return cfg.grid && !!cfg.gridCellScales[i] && gridSizes[i] / radius() <= Math.PI / 2;
+}
+
+function gridCellBounds(i, p) {
+  const step = gridSizes[i], latMax = Math.PI / 2 * radius(), x0 = Math.floor(p.x / step) * step, z0 = Math.floor(p.z / step) * step, y0 = Math.max(0, Math.floor(p.y / step) * step);
+  return {
+    x0: x0,
+    x1: x0 + step,
+    z0: Math.max(-latMax, z0),
+    z1: Math.min(latMax, z0 + step),
+    y0: y0,
+    y1: y0 + step
+  };
+}
+
+function gridCellReach(p) {
+  let top = 0;
+  for (let i = 0; i < gridSizes.length; i++) if (gridCellEnabled(i)) top = Math.max(top, gridCellBounds(i, p).y1);
+  return top;
+}
+
+function buildCellFrame(i, p) {
+  const g = cellBuffers[i], b = gridCellBounds(i, p), R = radius(), key = [ R, b.x0, b.z0, b.y0, updateWorldKey() ].join(",");
+  if (g.key === key) return g;
+  g.key = key;
+  g.top = b.y1;
+  g.origin = world([ (b.x0 + b.x1) / 2, b.y0, (b.z0 + b.z1) / 2 ]);
+  const v = [], P = (x, y, z) => sub(world([ x, y, z ]), g.origin);
+  const emit = (A, B) => {
+    if (gridInstancing) v.push(...A, ...B, 0); else for (const c of corners) v.push(...A, ...B, ...c, 0);
+  };
+  // Subdivide long arcs so big cells hug the planet's curvature.
+  const arc = (y, fixed, alongX) => {
+    const lo = alongX ? b.x0 : b.z0, hi = alongX ? b.x1 : b.z1, n = Math.max(1, Math.min(256, Math.ceil((hi - lo) / R / .004)));
+    for (let k = 0; k < n; k++) {
+      const s0 = mix(lo, hi, k / n), s1 = mix(lo, hi, (k + 1) / n);
+      emit(alongX ? P(s0, y, fixed) : P(fixed, y, s0), alongX ? P(s1, y, fixed) : P(fixed, y, s1));
+    }
+  };
+  for (const y of b.y0 > 0 ? [ b.y0, b.y1 ] : [ b.y1 ]) {
+    arc(y, b.z0, true);
+    arc(y, b.z1, true);
+    arc(y, b.x0, false);
+    arc(y, b.x1, false);
+  }
+  for (const x of [ b.x0, b.x1 ]) for (const z of [ b.z0, b.z1 ]) emit(P(x, b.y0, z), P(x, b.y1, z));
+  gl.bindBuffer(gl.ARRAY_BUFFER, g.line);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.DYNAMIC_DRAW);
+  g.count = gridInstancing ? v.length / 7 * 6 : v.length / 9;
+  return g;
+}
+
+function drawCellFrames(p, eye, rot, proj, w, h) {
+  if (!cfg.grid || cfg.gridCellOpacity <= 0) return;
+  const pr = sub(world([ p.x, p.y, p.z ]), eye), dpr = w / Math.max(1, canvas.clientWidth);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthMask(false);
+  for (let i = 0; i < gridSizes.length; i++) {
+    if (!gridCellEnabled(i)) continue;
+    const g = buildCellFrame(i, p);
+    if (!g.count) continue;
+    gl.useProgram(gp.pr);
+    if (logDepth) gl.uniform1f(gp.u.logFar, depthFactor);
+    gl.uniformMatrix4fv(gp.u.rot, false, rot);
+    gl.uniformMatrix4fv(gp.u.proj, false, proj);
+    gl.uniform2f(gp.u.viewport, w, h);
+    // A real beam about 1/2500 of the cell wide, held between the chosen
+    // screen width and twice that, so it reads as a thin line from afar
+    // and only swells a little when you fly right up to it.
+    gl.uniform1f(gp.u.thickness, gridSizes[i] / 2500);
+    gl.uniform1f(gp.u.minPixel, cfg.gridCellPixels * dpr);
+    gl.uniform1f(gp.u.maxPixel, cfg.gridCellPixels * 2 * dpr);
+    gl.uniform1f(gp.u.fadeRange, 1e15);
+    gl.uniform1f(gp.u.nearRange, 1e14);
+    gl.uniform1f(gp.u.opacity, cfg.gridCellOpacity);
+    gl.uniform3fv(gp.u.playerRel, pr);
+    gl.uniform3fv(gp.u.tileRel, sub(g.origin, eye));
+    gl.uniform4fv(gp.u.higher, [ 0, 0, 0, 0 ]);
+    gl.uniform4fv(gp.u.higherExtra, [ 0, 0, 0, 0 ]);
+    gl.uniform3fv(gp.u.color, gridColor(i));
+    gl.bindBuffer(gl.ARRAY_BUFFER, g.line);
+    if (gridInstancing) {
+      let attrs = [ [ "a", 3, 0 ], [ "b", 3, 12 ], [ "priority", 1, 24 ] ];
+      bindAttrs(gp, attrs, 28);
+      for (let [ name ] of attrs) gridInstancing.vertexAttribDivisorANGLE(gp.a[name], 1);
+      gl.bindBuffer(gl.ARRAY_BUFFER, gridCornerBuffer);
+      bindAttrs(gp, [ [ "corner", 2, 0 ] ], 8);
+      gridInstancing.drawArraysInstancedANGLE(gl.TRIANGLES, 0, 6, g.count / 6);
+      for (let [ name ] of attrs) gridInstancing.vertexAttribDivisorANGLE(gp.a[name], 0);
+    } else {
+      bindAttrs(gp, [ [ "a", 3, 0 ], [ "b", 3, 12 ], [ "corner", 2, 24 ], [ "priority", 1, 32 ] ], 36);
+      gl.drawArrays(gl.TRIANGLES, 0, g.count);
+    }
+    unbindAttrs(gp);
+  }
+  gl.depthMask(true);
+  gl.disable(gl.BLEND);
+  gl.useProgram(prog);
+}
+
 let gridViewFocus = null, gridFocusStamp = -Infinity, gridFocusEye = null, gridFocusDir = null, gridFocusKey = "";
 
 function gridRayGround(eye, dir) {
@@ -5156,7 +5345,7 @@ function drawGrid(p, eye, rot, proj, w, h, zoom = 1) {
     if (!gridTierEnabled(i)) continue;
     const step = gridSizes[i], air = gridOpacity(i, p.speed), ground = groundGridOpacity(i, p.speed), ar = gridRange(i, p.speed), gr = groundGridRange(i, p.speed);
     addEntry(i, gridBuffers, p, false, air, 0, ar, ar);
-    if ((cfg.gridSurfaceLines || cfg.labels && cfg.gridGroundLabels && gridGroundLabelTierEnabled(i)) && Math.max(0, p.y - cfg.maxHeight) <= gr * step && groundClearance <= gr * step * 2.5) addEntry(i, groundGridBuffers, {
+    if ((cfg.gridSurfaceLines && !gridPaintAvailable || cfg.labels && cfg.gridGroundLabels && gridGroundLabelTierEnabled(i)) && Math.max(0, p.y - cfg.maxHeight) <= gr * step && groundClearance <= gr * step * 2.5) addEntry(i, groundGridBuffers, {
       x: p.x,
       y: groundH,
       z: p.z
@@ -5173,7 +5362,7 @@ function drawGrid(p, eye, rot, proj, w, h, zoom = 1) {
         z: c[2]
       }, false, airMotion * opt, 1, 4, 4, true);
     }
-    if (focus.hit && cfg.gridOpticalGround[i] && gridGroundTierEnabled(i) && (cfg.gridSurfaceLines || cfg.labels && cfg.gridGroundLabels && gridGroundLabelTierEnabled(i)) && (focus.dist > gr * step * .9 || ground < .005)) {
+    if (focus.hit && cfg.gridOpticalGround[i] && gridGroundTierEnabled(i) && (cfg.gridSurfaceLines && !gridPaintAvailable || cfg.labels && cfg.gridGroundLabels && gridGroundLabelTierEnabled(i)) && (focus.dist > gr * step * .9 || ground < .005)) {
       const c = chart(focus.hit);
       addEntry(i, zoomGroundBuffers, {
         x: c[0],
@@ -5854,7 +6043,7 @@ function render(dt = 0) {
     we = add(pos, global(eye, B));
     target = add(eye, f);
   }
-  let fov = 2 * Math.atan(Math.tan(horizontalToVerticalFov(cfg.fov, w / h) / 2) / zoom), R = radius(), far = Math.max(15e3, Math.hypot(...we) + R + cfg.maxHeight + 1e3), projection = perspective(fov, w / h, .12, far), vm = view(eye, target, up), rot = vm.slice();
+  let fov = 2 * Math.atan(Math.tan(horizontalToVerticalFov(cfg.fov, w / h) / 2) / zoom), R = radius(), far = Math.max(15e3, Math.hypot(...we) + R + Math.max(cfg.maxHeight, active ? gridCellReach(p) : 0) + 1e3), projection = perspective(fov, w / h, .12, far), vm = view(eye, target, up), rot = vm.slice();
   rot[12] = rot[13] = rot[14] = 0;
   let M = [ B[0][0], B[1][0], B[2][0], B[0][1], B[1][1], B[2][1], B[0][2], B[1][2], B[2][2] ], M4 = [ M[0], M[1], M[2], 0, M[3], M[4], M[5], 0, M[6], M[7], M[8], 0, 0, 0, 0, 1 ], wr = matmul(rot, M4), vp = matmul(projection, rot);
   updateTerrainView(p, we, global([ -rot[2], -rot[6], -rot[10] ], B), global([ rot[0], rot[4], rot[8] ], B), global([ rot[1], rot[5], rot[9] ], B), projection, w, h, zoom);
@@ -5872,7 +6061,9 @@ function render(dt = 0) {
   gl.uniform1i(loc.tex, 0);
   gl.uniform1f(loc.material, cfg.terrainMaterials ? 1 : 0);
   gl.uniform1f(loc.textureStrength, cfg.landscapeTextureStrength);
+  bindGridPaint(active ? p : null, we, B);
   drawPlanet(we, M, B, rot, projection, far);
+  setGridPaint(false);
   drawClouds(eye, target, w / h, fov, up, B, we);
   gl.uniform1f(loc.material, 0);
   gl.uniform1f(loc.fog, 0);
@@ -5887,6 +6078,7 @@ function render(dt = 0) {
   finishGroundDepth(w, h);
   if (active) {
     drawGrid(p, we, wr, projection, w, h, zoom);
+    drawCellFrames(p, we, wr, projection, w, h);
     refreshPrediction(p);
     drawPrediction(p, we, wr, projection, w, h);
   }
@@ -6621,7 +6813,7 @@ function buildSettings() {
     buildSettings();
   });
   check(global, "Show grid", () => cfg.grid, v => cfg.grid = v);
-  check(global, "Terrain-following surface grid", () => cfg.gridSurfaceLines, v => {
+  check(global, gridPaintAvailable ? "Ground grid painted on terrain" : "Terrain-following surface grid", () => cfg.gridSurfaceLines, v => {
     cfg.gridSurfaceLines = v;
     resetGridBuffers();
   });
@@ -6708,6 +6900,23 @@ function buildSettings() {
       buildSettings();
     });
   }
+  let cellField = field("Grid · cell you're inside");
+  cellField.className = "grid-global";
+  small(cellField, "Always draws the one cell you are inside at the chosen sizes, as a thin frame that never fades with speed, so turning the camera around shows the box of space you are flying in. Its outline is painted onto the ground beneath you.");
+  for (let i = 2; i < gridSizes.length; i++) {
+    const tooBig = gridSizes[i] / radius() > Math.PI / 2;
+    check(cellField, formatDistance(gridSizes[i]) + " cell" + (tooBig ? " (larger than this planet)" : ""), () => !!cfg.gridCellScales[i], v => cfg.gridCellScales[i] = v);
+    const label = cellField.lastElementChild;
+    label.style.borderLeft = "4px solid " + cfg.gridHex[i];
+    label.style.paddingLeft = "6px";
+  }
+  range(cellField, "Frame width", 1, 16, .5, () => cfg.gridCellPixels, v => cfg.gridCellPixels = v, v => v + " px");
+  range(cellField, "Frame opacity", 0, 1, .01, () => cfg.gridCellOpacity, v => cfg.gridCellOpacity = v, v => Math.round(v * 100) + "%");
+  if (gridPaintAvailable) range(cellField, "Painted ground line width", .5, 8, .5, () => cfg.gridPaintPixels, v => cfg.gridPaintPixels = v, v => v + " px");
+  buttons(cellField, [ [ 0, "Reset cell frame defaults" ] ], () => {
+    for (const k of [ "gridCellScales", "gridCellPixels", "gridCellOpacity", "gridPaintPixels" ]) cfg[k] = JSON.parse(JSON.stringify(defaults[k]));
+    buildSettings();
+  });
   const speedLimit = MAX_CONFIG_SPEED, speedStopsUI = [ 0 ];
   for (let [ end, step ] of [ [ 20, 1 ], [ 100, 5 ], [ 500, 10 ], [ 1e3, 50 ], [ 5e3, 100 ], [ 1e4, 250 ], [ 5e4, 500 ], [ 1e5, 1e3 ], [ 25e4, 5e3 ], [ 1e6, 25e3 ], [ 5e6, 1e5 ], [ 1e7, 25e4 ], [ 5e7, 1e6 ], [ 1e8, 25e5 ], [ 25e7, 5e6 ], [ 1e9, 25e6 ], [ 5e9, 1e8 ], [ 1e10, 25e7 ], [ MAX_CONFIG_SPEED, 5e8 ] ]) for (let v = speedStopsUI.at(-1) + step; v <= end; v += step) speedStopsUI.push(v);
   for (let v of [ LIGHT_SPEED, 2 * LIGHT_SPEED, 5 * LIGHT_SPEED, 10 * LIGHT_SPEED, 25 * LIGHT_SPEED, 50 * LIGHT_SPEED, MAX_CONFIG_SPEED ]) speedStopsUI.push(v);

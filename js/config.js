@@ -157,5 +157,9 @@ export const defaults = {
   "gridMaxOpacity": .6,
   "gridFadeSpeed": 6,
   "gridVisibleScales": 3,
-  "gridDetail": "balanced"
+  "gridDetail": "balanced",
+  "gridCellScales": [ false, false, false, true, true, false, false, false ],
+  "gridCellPixels": 4.5,
+  "gridCellOpacity": .8,
+  "gridPaintPixels": 2
 };
