@@ -65,7 +65,7 @@ const numberLimits = {
   gridVisibleScales: [ 1, 4 ],
   targetFps: [ 30, 240 ],
   renderScale: [ .4, 1 ],
-  trailSeconds: [ 3, 180 ],
+  trailSeconds: [ .5, 180 ],
   trailOpacity: [ 0, 1 ],
   ribbonWidth: [ .2, 8 ],
   flightModelVersion: [ 1, 1 ],
@@ -142,7 +142,7 @@ const numberLimits = {
   gridGhost: [ 0, 1 ],
   predictionTapeWidth: [ .5, 10 ],
   predictionRibbonWidth: [ .08, 2 ],
-  predictionSeconds: [ 10, 90 ],
+  predictionSeconds: [ .5, 120 ],
   predictionOpacity: [ 0, 1 ],
   predictionWarning: [ 1, 30 ],
   walkSpeed: [ .5, MAX_CONFIG_SPEED ],
@@ -5928,53 +5928,66 @@ const trajectoryFS = gridFS.replace("uniform vec3 color;", "varying vec3 pathCol
 
 const tp = locations(makeProgram(trajectoryVS, trajectoryFS), [ "a", "b", "corner", "colorA", "colorB" ], [ "rot", "proj", "viewport", "thickness", "minPixel", "maxPixel", "fadeRange", "opacity", "playerRel", "tileRel" ]);
 
-// Flight ribbons. Ahead: the forecast path as an augmented-reality tape the
-// width of your wings, banked like your wings, coloured by how far ahead each
-// part is (grid colours: under 1 m white, to 10 m green, to 100 m blue ...),
-// with tape-measure ticks and a flowing chevron pattern. Behind: the path you
-// flew as a softer, whiter smoke ribbon measured back from you, which spreads
-// and fades with age.
+// Flight ribbons: a glass slab under you along the path, cut into tiles that
+// are fixed in the world (measured along the path from a fixed start), so
+// they slide past as you fly. Tile sizes and colours follow the grid ranks
+// (1 m, 10 m, 100 m ...), and a size fades out by the same speed rule as the
+// grid, so only the useful sizes show. Ahead it is clear Tron-style glass with
+// bright edges; behind it is the same glass cracking into shards that drop
+// away and fade over the trail time.
 const ribbonDerivatives = !!gl.getExtension("OES_standard_derivatives");
 
-const ribbonVS = "precision " + precision + " float;attribute vec3 center;attribute vec3 side;attribute float across;attribute float dist;attribute float age;uniform mat4 rot;uniform mat4 proj;uniform vec2 viewport;uniform vec3 tileRel;uniform float minPx;varying float vAcross;varying float vDist;varying float vAge;varying float vEye;void main(){vec3 c=center+tileRel;vec4 vc=rot*vec4(c,1.),ve=rot*vec4(c+side,1.);float k=1.;if(vc.z<-.1&&ve.z<-.1){vec4 pc=proj*vc,pe=proj*ve;float px=length((pe.xy/pe.w-pc.xy/pc.w)*viewport*.5);if(px>1e-4&&px<minPx)k=minPx/px;}vAcross=across;vDist=dist;vAge=age;vEye=-(rot*vec4(c+side*across*k,1.)).z;gl_Position=proj*rot*vec4(c+side*across*k,1.);}";
+const ribbonVS = "precision " + precision + " float;attribute vec3 center;attribute vec3 side;attribute float across;attribute float dist;attribute float station;attribute float age;attribute float face;uniform mat4 rot;uniform mat4 proj;uniform vec2 viewport;uniform vec3 tileRel;uniform float minPx;varying float vAcross;varying float vDist;varying float vStation;varying float vAge;varying float vFace;varying float vEye;void main(){vec3 c=center+tileRel;vec4 vc=rot*vec4(c,1.),ve=rot*vec4(c+side,1.);float k=1.;if(vc.z<-.1&&ve.z<-.1){vec4 pc=proj*vc,pe=proj*ve;float px=length((pe.xy/pe.w-pc.xy/pc.w)*viewport*.5);if(px>1e-4&&px<minPx)k=minPx/px;}vec4 v=rot*vec4(c+side*across*k,1.);vAcross=across;vDist=dist;vStation=station;vAge=age;vFace=face;vEye=-v.z;gl_Position=proj*v;}";
 
-const ribbonFS = (ribbonDerivatives ? "#extension GL_OES_standard_derivatives : enable\n#define RIBBON_TICKS 1\n" : "") + `precision ${precision} float;uniform vec3 palette[8];uniform float kind;uniform float time;uniform float opacity;uniform float hitDist;uniform float endDist;uniform float maxAge;varying float vAcross;varying float vDist;varying float vAge;varying float vEye;
-float rHash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
-float rNoise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(rHash(i),rHash(i+vec2(1.,0.)),f.x),mix(rHash(i+vec2(0.,1.)),rHash(i+1.),f.x),f.y);}
-vec3 tierColor(float idx){vec3 c=palette[0];for(int k=1;k<8;k++)if(float(k)<=idx+.5)c=palette[k];return c;}
+const ribbonFS = (ribbonDerivatives ? "#extension GL_OES_standard_derivatives : enable\n#define RIBBON_DERIV 1\n" : "") + `precision ${precision} float;uniform vec3 palette[8];uniform float rankVis[8];uniform float rankStep[8];uniform float rankOff[8];uniform float kind;uniform float time;uniform float opacity;uniform float hitDist;uniform float endDist;uniform float maxAge;uniform float halfWidth;varying float vAcross;varying float vDist;varying float vStation;varying float vAge;varying float vFace;varying float vEye;
+vec2 rHash2(vec2 p){p=vec2(dot(p,vec2(127.1,311.7)),dot(p,vec2(269.5,183.3)));return fract(sin(p)*43758.5453);}
 void main(){
- float d=max(vDist,0.),idx=clamp(ceil(log(max(d,1.))/2.302585-1e-4),0.,7.),a=abs(vAcross),s=pow(10.,max(idx-1.,0.));
- vec3 col=tierColor(idx),tickCol=tierColor(max(idx-1.,0.));
- float tick=0.;
- #ifdef RIBBON_TICKS
- float fw=max(fwidth(d),1e-5),m=abs(fract(d/s+.5)-.5)*s;
- tick=(1.-smoothstep(fw*1.2,fw*2.6,m))*(1.-smoothstep(.06,.2,fw/s))*step(.5,d);
- #endif
+ float a=abs(vAcross);
+ vec3 fill=palette[7],lines=vec3(0.);float parity=0.,lineA=0.;
+ // Coarse to fine: finer visible sizes take over the tint and the tile pattern.
+ for(int j=0;j<8;j++){
+  float vis=rankVis[7-j];
+  if(vis<.01)continue;
+  float x=vStation/rankStep[7-j]+rankOff[7-j];
+  fill=mix(fill,palette[7-j],vis);
+  parity=mix(parity,mod(floor(x),2.),vis);
+  float f=abs(fract(x+.5)-.5);
+  #ifdef RIBBON_DERIV
+  float fw=max(fwidth(x),1e-6),w=1.2+float(7-j)*.35;
+  float l=(1.-smoothstep(fw*w,fw*(w+1.4),f))*(1.-smoothstep(.12,.35,fw));
+  #else
+  float l=1.-smoothstep(.015,.03,f);
+  #endif
+  l*=vis;
+  lines=mix(lines,palette[7-j],l);lineA=max(lineA,l);
+ }
+ float rim=vFace>.5?1.:smoothstep(.78,.97,a);
+ vec3 col=mix(fill*1.05,vec3(1.),.22*rim);
+ col=mix(col,lines*1.15+.08,lineA);
+ float glass=.08+.09*parity+.55*rim+.85*lineA;
  float alpha;
  if(kind<.5){
-  float edge=smoothstep(.7,.93,a)*(1.-smoothstep(.96,1.,a));
-  float per=max(1.,s)*.5,f=fract((d+a*per*.7)/per-time*1.4);
-  float chevron=smoothstep(0.,.08,f)*(1.-smoothstep(.1,.3,f));
-  col=mix(col,vec3(1.),.18*edge);
-  col=mix(col,tickCol*1.1+.15,tick);
-  alpha=opacity*(.14+.6*edge+.2*chevron+.85*tick);
-  alpha*=smoothstep(1.2,5.,d)*(1.-smoothstep(endDist*.88,endDist,d))*smoothstep(.4,2.5,vEye);
-  if(hitDist>0.&&d>hitDist-max(8.,hitDist*.04)){col=vec3(1.,.16,.1);alpha=max(alpha,opacity*(.55+.35*sin(time*12.)));}
+  glass+=.04*sin(vStation*.35-time*4.);
+  alpha=opacity*glass*smoothstep(.8,3.5,vDist)*(1.-smoothstep(endDist*.9,endDist,vDist))*smoothstep(.4,2.5,vEye);
+  if(hitDist>0.&&vDist>hitDist-max(8.,hitDist*.04)){col=vec3(1.,.16,.1);alpha=max(alpha,opacity*(.55+.35*sin(time*12.)));}
  }else{
-  vec3 smoke=mix(col,vec3(.93,.95,.98),.55);
-  float n=rNoise(vec2(d*.35-time*.2,vAcross*1.7+vAge*.5))*.6+rNoise(vec2(d*1.3,vAcross*4.-time*.4))*.4;
-  float body=1.-smoothstep(.3,1.,a+(n-.5)*.55);
-  float life=1.-smoothstep(maxAge*.5,maxAge,vAge);
-  col=mix(smoke,mix(tickCol,vec3(1.),.35),tick*.7);
-  alpha=opacity*life*body*(.3+.55*n+.45*tick);
-  // The trail runs through the chase camera; keep it clear of the lens.
-  alpha*=smoothstep(.6,3.,d)*smoothstep(4.,16.,vEye);
+  float u=clamp(vAge/max(maxAge,.001),0.,1.);
+  // Shards: Voronoi cells about a third of the ribbon wide, in metres on the slab.
+  vec2 q=vec2(vStation,vAcross*halfWidth)/max(.15,halfWidth*.7),cell=floor(q),fr=fract(q);
+  float f1=9.,f2=9.;vec2 id=vec2(0.);
+  for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){vec2 o=vec2(float(x),float(y)),pt=o+rHash2(cell+o);float d=length(pt-fr);if(d<f1){f2=f1;f1=d;id=cell+o;}else if(d<f2)f2=d;}
+  float drop=rHash2(id+17.).x;
+  if(drop<smoothstep(.2,1.,u))discard;
+  float crack=(1.-smoothstep(0.,.07,f2-f1))*smoothstep(0.,.25,u);
+  col=mix(col,vec3(dot(col,vec3(.333))),.35*u);
+  col=mix(col,vec3(1.),crack*.65);
+  alpha=opacity*(glass*pow(1.-u,1.3)+crack*.55*(1.-u))*smoothstep(.6,3.,vDist)*smoothstep(4.,16.,vEye);
  }
  if(alpha<.003)discard;
  gl_FragColor=vec4(col,clamp(alpha,0.,1.));
 }`;
 
-const rp = locations(makeProgram(ribbonVS, ribbonFS), [ "center", "side", "across", "dist", "age" ], [ "rot", "proj", "viewport", "tileRel", "minPx", "palette[0]", "kind", "time", "opacity", "hitDist", "endDist", "maxAge" ]);
+const rp = locations(makeProgram(ribbonVS, ribbonFS), [ "center", "side", "across", "dist", "station", "age", "face" ], [ "rot", "proj", "viewport", "tileRel", "minPx", "palette[0]", "rankVis[0]", "rankStep[0]", "rankOff[0]", "kind", "time", "opacity", "hitDist", "endDist", "maxAge", "halfWidth" ]);
 
 const ribbonBuffer = gl.createBuffer();
 
@@ -5988,13 +6001,14 @@ function wingRight(p) {
   return norm(global(bodyFrame(p).r, basis(p.x, p.z)));
 }
 
-// Sample where you have been: about every 1/30 s of travel, at least 0.5 m apart.
+// Sample where you have been, with the path station (cumulative distance) at
+// that moment, so the tiles stay fixed to the world behind you.
 function recordTrail(p) {
   if (!launched || crashed || !p || p.grounded) return;
   const now = p.flightTime || 0, pos = world([ p.x, p.y, p.z ]), last = trail.at(-1);
   if (last && now < last.t) clearTrail();
   const latest = trail.at(-1);
-  if (!latest || Math.hypot(...sub(pos, latest.p)) >= Math.max(.5, (p.speed || 0) / 30)) trail.push({ p: pos, r: wingRight(p), t: now });
+  if (!latest || Math.hypot(...sub(pos, latest.p)) >= Math.max(.5, (p.speed || 0) / 30)) trail.push({ p: pos, r: wingRight(p), t: now, s: p.distance || 0 });
   const oldest = now - cfg.trailSeconds;
   let drop = 0;
   while (drop < trail.length - 2 && trail[drop].t < oldest) drop++;
@@ -6002,23 +6016,37 @@ function recordTrail(p) {
   if (trail.length > 8e3) trail.splice(0, trail.length - 8e3);
 }
 
-// Build a strip. Each sample: world position, wing "right" vector, distance
-// from you along the path, age in seconds. Wing direction is kept
-// perpendicular to the path so the strip lies flat like your wings.
-function ribbonStrip(samples, origin, half, spread) {
+function thinSamples(samples, limit) {
+  if (samples.length <= limit) return samples;
+  const stride = Math.ceil(samples.length / limit), out = [];
+  for (let i = 0; i < samples.length; i++) if (i % stride === 0 || i === samples.length - 1) out.push(samples[i]);
+  return out;
+}
+
+// A slab hanging just below you: top face plus two side faces. Its sideways
+// direction follows your wings, kept perpendicular to the path.
+function ribbonSlab(samples, origin, stationBase, half, drop, thick) {
   const out = [], n = samples.length;
   if (n < 2) return out;
-  const sides = samples.map((q, i) => {
+  const frames = samples.map((q, i) => {
     const t = norm(sub(samples[Math.min(n - 1, i + 1)].p, samples[Math.max(0, i - 1)].p));
     let r = sub(q.r, mul(t, dot(q.r, t)));
     if (Math.hypot(...r) < 1e-3) r = cross(norm(q.p), t);
-    return mul(norm(r), half * (1 + spread * (q.age || 0)));
+    r = norm(r);
+    let up = norm(cross(r, t));
+    if (dot(up, norm(q.p)) < 0) up = mul(up, -1);
+    const c = sub(q.p, origin);
+    return { side: mul(r, half), top: sub(c, mul(up, drop)), bottom: sub(c, mul(up, drop + thick)) };
   });
+  const v = (C, S, across, q, face) => out.push(...C, ...S, across, q.d, q.s - stationBase, q.age || 0, face);
   for (let i = 0; i < n - 1; i++) {
-    const A = sub(samples[i].p, origin), B = sub(samples[i + 1].p, origin), sa = sides[i], sb = sides[i + 1], da = samples[i].d, db = samples[i + 1].d, aa = samples[i].age || 0, ab = samples[i + 1].age || 0;
-    const v = (C, S, across, d, age) => out.push(...C, ...S, across, d, age);
-    v(A, sa, -1, da, aa); v(A, sa, 1, da, aa); v(B, sb, -1, db, ab);
-    v(A, sa, 1, da, aa); v(B, sb, 1, db, ab); v(B, sb, -1, db, ab);
+    const A = frames[i], B = frames[i + 1], qa = samples[i], qb = samples[i + 1];
+    v(A.top, A.side, -1, qa, 0); v(A.top, A.side, 1, qa, 0); v(B.top, B.side, -1, qb, 0);
+    v(A.top, A.side, 1, qa, 0); v(B.top, B.side, 1, qb, 0); v(B.top, B.side, -1, qb, 0);
+    for (const sgn of [ -1, 1 ]) {
+      v(A.top, A.side, sgn, qa, 1); v(A.bottom, A.side, sgn, qa, 1); v(B.top, B.side, sgn, qb, 1);
+      v(A.bottom, A.side, sgn, qa, 1); v(B.bottom, B.side, sgn, qb, 1); v(B.top, B.side, sgn, qb, 1);
+    }
   }
   return out;
 }
@@ -6033,39 +6061,39 @@ function drawRibbon(data, kind, opacity, minPx, extra) {
   gl.uniform1f(rp.u.maxAge, extra.maxAge || 1);
   gl.bindBuffer(gl.ARRAY_BUFFER, ribbonBuffer);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.DYNAMIC_DRAW);
-  bindAttrs(rp, [ [ "center", 3, 0 ], [ "side", 3, 12 ], [ "across", 1, 24 ], [ "dist", 1, 28 ], [ "age", 1, 32 ] ], 36);
-  gl.drawArrays(gl.TRIANGLES, 0, data.length / 9);
+  bindAttrs(rp, [ [ "center", 3, 0 ], [ "side", 3, 12 ], [ "across", 1, 24 ], [ "dist", 1, 28 ], [ "station", 1, 32 ], [ "age", 1, 36 ], [ "face", 1, 40 ] ], 44);
+  gl.drawArrays(gl.TRIANGLES, 0, data.length / 11);
   unbindAttrs(rp);
 }
 
 function drawPrediction(p, eye, rot, proj, w, h) {
   recordTrail(p);
-  const origin = world([ p.x, p.y, p.z ]), dpr = w / Math.max(1, canvas.clientWidth), half = cfg.ribbonWidth * .5;
+  const origin = world([ p.x, p.y, p.z ]), dpr = w / Math.max(1, canvas.clientWidth), half = cfg.ribbonWidth * .5, scale = cfg.pilotScale / 1.8, drop = .45 * scale, thick = Math.max(.05, cfg.ribbonWidth * .1);
+  const here = p.distance || 0, stationBase = Math.floor(here / 1e4) * 1e4;
   let behind = [], ahead = [], hitDist = 0, endDist = 0;
   if (cfg.trail && trail.length > 1) {
-    const now = p.flightTime || 0, samples = [];
+    const now = p.flightTime || 0, samples = [ { p: origin, r: wingRight(p), d: 0, s: here, age: 0 } ];
     let d = Math.hypot(...sub(origin, trail.at(-1).p));
-    samples.push({ p: origin, r: wingRight(p), d: 0, age: 0 });
     for (let i = trail.length - 1; i >= 0; i--) {
       if (i < trail.length - 1) d += Math.hypot(...sub(trail[i + 1].p, trail[i].p));
-      samples.push({ p: trail[i].p, r: trail[i].r, d: d, age: Math.max(0, now - trail[i].t) });
+      samples.push({ p: trail[i].p, r: trail[i].r, d: d, s: trail[i].s ?? here - d, age: Math.max(0, now - trail[i].t) });
     }
-    behind = ribbonStrip(samples, origin, half, .05);
+    behind = ribbonSlab(thinSamples(samples, 1200), origin, stationBase, half, drop, thick);
   }
   if (cfg.prediction && prediction.points.length > 1) {
     const segments = prediction.tapeSegments || tapeSegments(prediction.points, prediction.times), passed = predictionProgress(segments, p, origin).station;
     let points = clippedTape(segments, passed);
     if (points.length > 1) {
       points[0] = origin;
-      const stride = Math.max(1, Math.ceil(points.length / 1500)), right = wingRight(p), samples = [];
+      const right = wingRight(p), samples = [];
       let d = 0;
       for (let i = 0; i < points.length; i++) {
         if (i) d += Math.hypot(...sub(points[i], points[i - 1]));
-        if (i % stride === 0 || i === points.length - 1) samples.push({ p: points[i], r: right, d: d, age: 0 });
+        samples.push({ p: points[i], r: right, d: d, s: here + d, age: 0 });
       }
       endDist = d;
       if (prediction.hit) hitDist = d;
-      ahead = ribbonStrip(samples, origin, half, 0);
+      ahead = ribbonSlab(thinSamples(samples, 1200), origin, stationBase, half, drop, thick);
     }
   }
   if (!behind.length && !ahead.length) return;
@@ -6079,13 +6107,15 @@ function drawPrediction(p, eye, rot, proj, w, h) {
   gl.uniform2f(rp.u.viewport, w, h);
   gl.uniform3fv(rp.u.tileRel, sub(origin, eye));
   gl.uniform3fv(rp.u["palette[0]"], gridSizes.flatMap((_, i) => gridColor(i)));
+  // Same speed rule as the grid, for every size, so fast flight still shows the big colours.
+  gl.uniform1fv(rp.u["rankVis[0]"], gridSizes.map((_, i) => gridSizes[i] / radius() <= Math.PI / 2 ? rankSpeedFade(i, p.speed) : 0));
+  gl.uniform1fv(rp.u["rankStep[0]"], gridSizes);
+  gl.uniform1fv(rp.u["rankOff[0]"], gridSizes.map(step => stationBase / step - Math.floor(stationBase / step)));
+  gl.uniform1f(rp.u.halfWidth, half);
   gl.uniform1f(rp.u.time, (performance.now() / 1e3) % 1e4);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   drawRibbon(behind, 1, cfg.trailOpacity, 3 * dpr, { maxAge: cfg.trailSeconds });
-  // The forecast glows additively, like a head-up display projected on the world.
-  gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
   drawRibbon(ahead, 0, cfg.predictionOpacity, 4 * dpr, { hitDist: hitDist, endDist: endDist });
-  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   gl.depthMask(true);
   gl.disable(gl.BLEND);
   gl.useProgram(prog);
@@ -7309,16 +7339,16 @@ function buildSettings() {
     cfg.prediction = v;
     pathStamp = -Infinity;
   });
-  range(hud, "Prediction time", 10, 90, 1, () => cfg.predictionSeconds, v => {
+  range(hud, "Glass ahead (seconds)", .5, 120, .1, () => cfg.predictionSeconds, v => {
     cfg.predictionSeconds = v;
     pathStamp = -Infinity;
-  }, v => v + " s");
+  }, v => v.toFixed(1) + " s");
   range(hud, "Prediction opacity", 0, 1, .01, () => cfg.predictionOpacity, v => cfg.predictionOpacity = v, v => Math.round(v * 100) + "%");
-  check(hud, "Smoke trail behind you", () => cfg.trail, v => cfg.trail = v);
-  range(hud, "Trail length", 3, 180, 1, () => cfg.trailSeconds, v => cfg.trailSeconds = v, v => v + " s");
+  check(hud, "Shattering glass behind you", () => cfg.trail, v => cfg.trail = v);
+  range(hud, "Glass behind (seconds)", .5, 180, .1, () => cfg.trailSeconds, v => cfg.trailSeconds = v, v => v.toFixed(1) + " s");
   range(hud, "Trail opacity", 0, 1, .01, () => cfg.trailOpacity, v => cfg.trailOpacity = v, v => Math.round(v * 100) + "%");
   range(hud, "Ribbon width", .2, 8, .1, () => cfg.ribbonWidth, v => cfg.ribbonWidth = v, v => v.toFixed(1) + " m");
-  small(hud, "The ribbon ahead is your forecast path at the width and bank of your wings, coloured by distance with the grid colours (white under 1 m, green to 10 m, blue to 100 m, purple to 1 km …) and tape-measure ticks; it turns red where you would hit the ground. The smoke trail behind is measured back from you the same way. G-load measures aerodynamic and propulsion acceleration excluding gravity.");
+  small(hud, "A glass slab runs under you along your path, as wide as your wings and banked like them. It is cut into tiles fixed to the world, sized and coloured like the grid ranks (white 1 m, green 10 m, blue 100 m …), so they slide past as you fly; sizes fade out by the same speed rule as the grid. Ahead it is clear glass with bright edges and turns red where you would hit the ground; behind it cracks, sheds shards and fades over the time you set. G-load measures aerodynamic and propulsion acceleration excluding gravity.");
   let ground = field("Summit movement");
   speedRange(ground, "Walking pace (m/s)", () => cfg.walkSpeed, v => cfg.walkSpeed = v, .5);
   speedRange(ground, "Peak running speed (m/s)", () => cfg.runSpeed, v => cfg.runSpeed = v, 3);
